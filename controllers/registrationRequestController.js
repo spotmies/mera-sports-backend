@@ -9,7 +9,7 @@
  */
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
-import { cancelEntry } from "../utils/entryCancel.js";
+import { cancelEntry, tellPlayerOnWhatsApp } from "../utils/entryCancel.js";
 import { hasRefunds } from "../utils/entryRefunds.js";
 import { assertCanReplace } from "../utils/registrationReplace.js";
 import { badRequestBody } from "../utils/registrationRules.js";
@@ -378,6 +378,16 @@ export const rejectRequest = async (req, res) => {
         if (!(await close(request, "declined", req.user.id, note))) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
         await tellRequester(request, "Your request was not approved",
             `The organiser did not approve your ${request.kind === "cancel" ? "cancellation" : "replacement"} request: ${describe(request)}.${note ? ` Note: ${note}` : ""} Your entry is unchanged.`, "warning");
+        if (request.kind === "cancel") {
+            const { data: event } = await supabaseAdmin.from("events").select("name").eq("id", request.event_id).maybeSingle();
+            // Not awaited: the request is already closed.
+            void tellPlayerOnWhatsApp({
+                playerId: request.requested_by,
+                registrationNo: request.registration_no,
+                eventName: event?.name || "the event",
+                status: `Not cancelled. The organiser did not approve your cancellation request (${request.category_label}), so your entry stays.${note ? ` Note: ${note}` : ""}`,
+            });
+        }
         res.json({ success: true });
     } catch (err) {
         fail(res, err, "REJECT REQUEST");

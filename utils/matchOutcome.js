@@ -143,11 +143,26 @@ export function outcomeColumns(match) {
     };
 }
 
-/** The admin's note stays with the organisers. */
+// Umpire bookkeeping on a match row: organisers only, never on the public site.
+const UMPIRE_ONLY_COLUMNS = ["umpire_id", "umpire_draft", "umpire_draft_at", "umpire_submitted_at"];
+
+/**
+ * The admin's note and the umpire bookkeeping stay with the organisers. The
+ * public only learns THAT an umpire is scoring a match (in_progress), never the
+ * unconfirmed score.
+ */
 export function withoutOutcomeNotes(matches) {
     return (matches || []).map((m) => {
-        if (!m?.score?.outcome?.note) return m;
-        const { note, ...outcome } = m.score.outcome;
-        return { ...m, score: { ...m.score, outcome } };
+        if (!m || typeof m !== "object") return m;
+        let row = m;
+        if (UMPIRE_ONLY_COLUMNS.some((c) => c in row)) {
+            const inProgress = Boolean(row.umpire_id && row.umpire_draft && row.status !== "COMPLETED");
+            row = { ...row };
+            for (const c of UMPIRE_ONLY_COLUMNS) delete row[c];
+            if (inProgress) row.in_progress = true;
+        }
+        if (!row?.score?.outcome?.note) return row;
+        const { note, ...outcome } = row.score.outcome;
+        return { ...row, score: { ...row.score, outcome } };
     });
 }

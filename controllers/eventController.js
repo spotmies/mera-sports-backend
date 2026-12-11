@@ -628,8 +628,23 @@ const countRegistrationsByCategory = async (eventId) => {
 const categoryLabel = (cat) =>
     [cat?.category || cat?.name || "Category", cat?.gender, cat?.matchType].filter(Boolean).join(" · ");
 
+// What a registered player signed up for. Fee, openings, dates and age stay editable.
+const LOCKED_CATEGORY_FIELDS = [
+    { label: "category name", read: (c) => c.category },
+    { label: "gender", read: (c) => c.gender, known: ["male", "female", "mixed"] },
+    { label: "match type", read: (c) => c.matchType || c.match_type, known: ["singles", "doubles", "team"] },
+];
+
+/** The first locked field an edit changes, if any. A value the form cannot show may be corrected. */
+const changedLockedField = (before, after) => LOCKED_CATEGORY_FIELDS.find(({ read, known }) => {
+    const was = String(read(before) ?? "").trim().toLowerCase();
+    if (!was || (known && !known.includes(was))) return false;
+    return was !== String(read(after) ?? "").trim().toLowerCase();
+});
+
 /**
- * Refusal when a save would drop a category that still has registrations.
+ * Refusal when a save would drop a category that still has registrations, or
+ * change what it is (name, gender, match type).
  *
  * Registrations, draws, leagues and matches all point at a category by its id.
  * Dropping the category (deleting it in Edit Event, or a stale edit form that
@@ -641,13 +656,28 @@ export const categoryRemovalRefusal = async (eventId, nextCategories) => {
     const { data: current, error } = await supabaseAdmin
         .from("events").select("categories").eq("id", eventId).maybeSingle();
     if (error) throw error;
-    const keep = new Set((Array.isArray(nextCategories) ? nextCategories : [])
-        .map((cat) => String(cat?.id ?? "")).filter(Boolean));
-    const removed = (Array.isArray(current?.categories) ? current.categories : [])
-        .filter((cat) => cat?.id !== undefined && cat?.id !== null && !keep.has(String(cat.id)));
-    if (removed.length === 0) return null;
+    const next = new Map((Array.isArray(nextCategories) ? nextCategories : [])
+        .filter((cat) => String(cat?.id ?? "")).map((cat) => [String(cat.id), cat]));
+    const saved = (Array.isArray(current?.categories) ? current.categories : [])
+        .filter((cat) => cat?.id !== undefined && cat?.id !== null);
+    const removed = saved.filter((cat) => !next.has(String(cat.id)));
+    const changed = saved
+        .map((cat) => ({ cat, field: next.has(String(cat.id)) && changedLockedField(cat, next.get(String(cat.id))) }))
+        .filter((c) => c.field);
+    if (removed.length === 0 && changed.length === 0) return null;
 
     const counts = await countRegistrationsByCategory(eventId);
+    const locked = changed.find(({ cat }) => counts[String(cat.id)] > 0);
+    if (locked) {
+        const registrations = counts[String(locked.cat.id)];
+        return {
+            success: false,
+            code: "CATEGORY_LOCKED",
+            message: `Cannot change the ${locked.field.label} of "${categoryLabel(locked.cat)}": it has ${registrations} registration${registrations === 1 ? "" : "s"}. `
+                + "Add a new category instead, and close registration on this one.",
+            categories: [{ id: String(locked.cat.id), label: categoryLabel(locked.cat), registrations }],
+        };
+    }
     const blocked = removed
         .filter((cat) => counts[String(cat.id)] > 0)
         .map((cat) => ({ id: String(cat.id), label: categoryLabel(cat), registrations: counts[String(cat.id)] }));

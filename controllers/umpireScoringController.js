@@ -1,0 +1,643 @@
+/**
+ * Umpire scoring: group, knockout and team-tie matches (heats are in
+ * umpireHeatController.js).
+ *
+ * Umpire (verifyUmpire): sees the matches given to them, saves a draft while
+ * the match is played, then Submit final, or records a walkover / retired /
+ * disqualified result. Both run the admin's own handlers, so the winner is
+ * decided and moved to the next round exactly as the admin's Save & lock does.
+ *
+ * Admin (verifyAdmin + event access): gives matches to umpires on the event's
+ * list, sets a court, and corrects a finished result with a reason.
+ *
+ * Every umpire write names the version it was made from (the row's
+ * updated_at). A screen that is out of date is refused, never merged.
+ */
+import { supabaseAdmin } from "../config/supabaseClient.js";
+import { finalizeRoundMatches, updateMatchScore } from "./matchController.js";
+import { recordResult } from "./bracketController.js";
+import { mirrorBracketMatches, recordMatchOutcome } from "./matchOutcomeController.js";
+import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
+import { heatsForUmpire, unassignHeats } from "./umpireHeatController.js";
+import { entrantId, revertOutcome } from "../utils/matchOutcome.js";
+import { invalidateMatchesCache } from "../utils/matchesCache.js";
+import {
+    buildContext, categoryLabel, cleanDraft, finalizeRequest, findInBracket, finishedScore, groupRequest, isGroupRow, loadLeagues,
+    loadMatchContext, logScore, nextMatchHasResult, notForUmpires, resultOf, runHandler, scoreOf, scoreText, scoringOf,
+    sideName, sidesOf, umpirePlaysIn,
+} from "../utils/umpireScoring.js";
+
+const MAX_REASON = 300;
+const MAX_COURT = 40;
+const NEXT_PLAYED = "The next match already has a result, so the winner cannot change. Correct the later match first.";
+const OUTCOMES = ["WALKOVER", "RETIRED", "DISQUALIFIED"];
+
+const now = () => new Date().toISOString();
+const refuse = (res, status, message, code) => res.status(status).json({ success: false, message, ...(code ? { code } : {}) });
+const handle = (label, fn) => async (req, res) => {
+    try {
+        await fn(req, res);
+    } catch (err) {
+        console.error(`UMPIRE SCORING ${label} ERROR:`, err?.message || err);
+        if (!res.headersSent) refuse(res, 500, "Something went wrong. Please try again.");
+    }
+};
+const read = async (query) => {
+    const { data, error } = await query;
+    if (error) throw error;
+    return data;
+};
+
+// ─── What a match looks like to an umpire ────────────────────────────────────
+
+const sideOfWinner = (row, sides) => {
+    const w = entrantId(row.winner);
+    if (!w) return null;
+    if (w === entrantId(sides.a)) return "A";
+    if (w === entrantId(sides.b)) return "B";
+    return null;
+};
+
+/** "Group A", and "· Round 2" for a later league round. */
+const groupLabel = (ctx) => {
+    const group = ctx.row.player_a?.group || ctx.row.player_b?.group;
+    return [group ? `Group ${group}` : "Group match", ctx.groupRound > 1 ? `Round ${ctx.groupRound}` : ""].filter(Boolean).join(" · ");
+};
+
+/** ready | in_progress | waiting | setup | done | unavailable */
+const statusOf = (ctx, scoring, sides) => {
+    if (ctx.row.status === "COMPLETED") return "done";
+    if (notForUmpires(ctx)) return "unavailable";
+    if (!sides.a || !sides.b) return "waiting";
+    if (scoring.kind === "sets" && !scoring.configured) return "setup";
+    if (ctx.row.umpire_draft) return "in_progress";
+    return "ready";
+};
+
+const STATUS_ORDER = ["in_progress", "ready", "waiting", "setup", "unavailable", "done"];
+
+const viewOf = (ctx) => {
+    const { row, event, cat, round, rounds } = ctx;
+    const sides = sidesOf(ctx);
+    const scoring = scoringOf(ctx);
+    const status = statusOf(ctx, scoring, sides);
+    const outcome = row.score?.outcome ? { type: row.score.outcome.type, side: row.score.outcome.side } : null;
+    return {
+        id: row.id,
+        eventId: event?.id ?? row.event_id,
+        eventName: event?.name || "",
+        kind: ctx.kind,
+        category: categoryLabel(cat, ctx.league?.category_label || String(row.category_id || "")),
+        round: ctx.kind === "group" ? groupLabel(ctx) : row.round_name,
+        roundIndex: ctx.kind === "group" ? ctx.groupRound : Math.max(0, rounds.indexOf(round)),
+        matchNumber: (Number.isInteger(row.match_index) ? row.match_index : 0) + 1,
+        // Which teams' tie this single match belongs to.
+        tie: row.player_a?.teamMatchupId
+            ? { a: row.player_a.teamName || "", b: row.player_b?.teamName || "", number: Number(row.player_a.matchNumber) || null }
+            : null,
+        court: row.court || null,
+        a: sides.a ? { name: sideName(sides.a) || "Player A" } : null,
+        b: sides.b ? { name: sideName(sides.b) || "Player B" } : null,
+        scoring,
+        status,
+        unavailableReason: status === "unavailable" ? notForUmpires(ctx) : null,
+        draft: row.umpire_draft || null,
+        result: row.status === "COMPLETED"
+            ? { sets: Array.isArray(row.score?.sets) ? row.score.sets : [], text: scoreText(row.score), winner: sideOfWinner(row, sides), outcome }
+            : null,
+        submittedAt: row.umpire_submitted_at || null,
+        updatedAt: row.updated_at,
+    };
+};
+
+// ─── Umpire guards ───────────────────────────────────────────────────────────
+
+const onPanel = async (eventId, umpireId) =>
+    ((await read(supabaseAdmin.from("event_umpires").select("umpire_id").eq("event_id", eventId).eq("umpire_id", umpireId).limit(1))) || []).length > 0;
+
+/** The match, if it is this umpire's and they are still on the event. */
+const myMatch = async (req, res) => {
+    const ctx = await loadMatchContext(req.params.matchId);
+    if (!ctx || String(ctx.row.umpire_id || "") !== String(req.umpire.id)) {
+        refuse(res, 404, "This match is not given to you. Ask the organiser.", "NOT_YOUR_MATCH");
+        return null;
+    }
+    if (!(await onPanel(ctx.row.event_id, req.umpire.id))) {
+        refuse(res, 403, "You are no longer on this event's umpire list.", "NOT_ON_EVENT");
+        return null;
+    }
+    return ctx;
+};
+
+/** Everything that must hold before an umpire changes a match. */
+const writable = async (ctx, req, res, { needScoring = true } = {}) => {
+    const { row } = ctx;
+    if (row.status === "COMPLETED") return refuse(res, 409, "This match already has a result. Ask the organiser if it needs a change.", "ALREADY_DONE"), false;
+    const reason = notForUmpires(ctx);
+    if (reason) return refuse(res, 400, reason, "NOT_FOR_UMPIRES"), false;
+    const sides = sidesOf(ctx);
+    if (!sides.a || !sides.b) return refuse(res, 409, "Both players are not known yet. Wait for the previous match.", "WAITING_FOR_PLAYERS"), false;
+    const scoring = scoringOf(ctx);
+    if (needScoring && scoring.kind === "sets" && !scoring.configured) {
+        return refuse(res, 409, "The organiser has not set the number of sets for this round yet.", "ROUND_NOT_SET_UP"), false;
+    }
+    if (await umpirePlaysIn(sides, req.umpire.mobile, ctx.league?.rules?.teams || [])) {
+        return refuse(res, 403, "You are playing in this match, so you cannot score it. Ask the organiser to give it to another umpire.", "OWN_MATCH"), false;
+    }
+    if (!req.body?.updatedAt || String(req.body.updatedAt) !== String(row.updated_at)) {
+        return refuse(res, 409, "This match was changed by someone else. Reload it to see the latest.", "STALE"), false;
+    }
+    return true;
+};
+
+/**
+ * Takes this version of the match: only one write can do so, and none after
+ * anyone else (admin or umpire) has changed the row.
+ */
+const claim = async (row, fields) => {
+    const rows = await read(
+        supabaseAdmin.from("matches").update({ ...fields, updated_at: now() })
+            .eq("id", row.id).eq("updated_at", row.updated_at).select("id, updated_at")
+    );
+    return (rows || []).length > 0 ? rows[0] : null;
+};
+
+/** The row's own copy of the players, where it has none yet. */
+const missingPlayers = (row, sides) => ({
+    ...(!entrantId(row.player_a) && sides.a ? { player_a: sides.a } : {}),
+    ...(!entrantId(row.player_b) && sides.b ? { player_b: sides.b } : {}),
+});
+
+/**
+ * Puts the winner on the next match's own row. Save & lock moves them in the
+ * bracket, but its write to that row is rejected by the database (it lacks the
+ * required columns), so without this the next umpire's row stays empty.
+ */
+const fillNextRow = async (ctx) => {
+    const fresh = await loadMatchContext(ctx.row.id);
+    const match = fresh?.found?.match;
+    if (!match?.winnerTo || !match.winnerToSlot) return;
+    const next = findInBracket(fresh.rounds, match.winnerTo)?.match;
+    const player = next?.[match.winnerToSlot];
+    if (!entrantId(player)) return;
+    const column = match.winnerToSlot === "player1" ? "player_a" : "player_b";
+    await read(
+        supabaseAdmin.from("matches").update({ [column]: player, updated_at: now() })
+            .eq("bracket_id", fresh.bracket.id).eq("bracket_match_id", String(next.id)).neq("status", "COMPLETED").select("id")
+    );
+};
+
+// ─── Saving a result ─────────────────────────────────────────────────────────
+
+/** Saves through the same handler the admin screen uses for this kind of match. */
+const saveResult = async (ctx, scoring, finished) => {
+    const group = ctx.kind === "group";
+    const done = group
+        ? await runHandler(updateMatchScore, groupRequest(ctx, scoring, scoreOf(finished)))
+        : await runHandler(finalizeRoundMatches, finalizeRequest(ctx, scoring, scoreOf(finished)));
+    const ok = done.status === 200 && Boolean(done.body?.success) && (group || done.body.finalizedCount > 0);
+    return { ok, status: done.status, message: done.body?.message };
+};
+
+const teamIdOf = (value) => String(value?.id ?? value ?? "").trim();
+
+/** The single matches of one team tie. */
+const tieRows = async (ctx) => {
+    const key = ctx.row.player_a?.teamMatchupId || ctx.row.player_b?.teamMatchupId;
+    const rows = await read(supabaseAdmin.from("matches").select("*").eq("bracket_id", ctx.bracket.id).eq("round_name", ctx.row.round_name));
+    return (rows || []).filter((r) => (r.player_a?.teamMatchupId || r.player_b?.teamMatchupId) === key);
+};
+
+/**
+ * Who has the tie, once all its matches are finished: matches won, then sets
+ * won, then points — the order the admin screen and the standings use.
+ */
+const tieWinner = (rows) => {
+    if (!rows.length || !rows.every((r) => r.status === "COMPLETED")) return null;
+    const stats = new Map();
+    const of = (team) => stats.get(team) || stats.set(team, [0, 0, 0]).get(team);
+    for (const r of rows) {
+        const a = r.player_a?.teamId, b = r.player_b?.teamId;
+        const winner = entrantId(r.winner);
+        if (winner && winner === entrantId(r.player_a) && a) of(String(a))[0]++;
+        if (winner && winner === entrantId(r.player_b) && b) of(String(b))[0]++;
+        for (const set of r.score?.sets || []) {
+            const x = Number(set.player1 || 0), y = Number(set.player2 || 0);
+            if (a) of(String(a))[2] += x;
+            if (b) of(String(b))[2] += y;
+            if (x > y && a) of(String(a))[1]++;
+            if (y > x && b) of(String(b))[1]++;
+        }
+    }
+    const order = [...stats].sort(([, x], [, y]) => y[0] - x[0] || y[1] - x[1] || y[2] - x[2]);
+    if (!order.length) return null;
+    // Level on all three: the organiser decides.
+    if (order[1] && order[0][1].every((v, i) => v === order[1][1][i])) return null;
+    return order[0][0];
+};
+
+/** The tie itself in the draw: the match between the two teams. */
+const tieInBracket = (ctx) => {
+    const teams = [ctx.row.player_a?.teamId, ctx.row.player_b?.teamId].map((t) => String(t ?? ""));
+    return (ctx.round?.matches || []).find((m) => teams.includes(teamIdOf(m.player1)) && teams.includes(teamIdOf(m.player2))) || null;
+};
+
+/** Moves the winning team on, with the admin's own bracket result handler. */
+const advanceTie = async (ctx) => {
+    const fresh = await loadMatchContext(ctx.row.id);
+    const match = tieInBracket(fresh);
+    if (!match || match.winner) return;
+    const winner = tieWinner(await tieRows(fresh));
+    if (!winner) return;
+    const slot = teamIdOf(match.player1) === winner ? "player1" : teamIdOf(match.player2) === winner ? "player2" : null;
+    if (!slot) return;
+    const categoryId = String(fresh.row.category_id);
+    const done = await runHandler(recordResult, {
+        params: { id: String(fresh.row.event_id), categoryId },
+        body: {
+            categoryId, categoryLabel: fresh.bracket.category, roundName: fresh.row.round_name,
+            matchId: match.id, winner: slot, propagation: true,
+        },
+    });
+    // The single match is saved either way; the admin screen can still move the team on.
+    if (done.status !== 200) console.error("UMPIRE TIE ADVANCE ERROR:", done.body?.message || done.status);
+};
+
+/** After a result: move on whoever it moves on. */
+const afterResult = async (ctx) => {
+    if (ctx.kind === "knockout") await fillNextRow(ctx);
+    if (ctx.kind === "tie") await advanceTie(ctx);
+};
+
+const umpireBy = (req) => ({ role: "umpire", id: req.umpire.id, name: req.umpire.name });
+
+// ─── Umpire endpoints ────────────────────────────────────────────────────────
+
+// GET /api/umpire/events/:eventId/matches
+export const umpireEventMatches = handle("LIST", async (req, res) => {
+    const eventId = await resolveEventIdByIdentifier(req.params.eventId);
+    if (eventId == null) return refuse(res, 404, "Event not found.");
+    if (!(await onPanel(eventId, req.umpire.id))) return refuse(res, 403, "You are not on this event's umpire list.", "NOT_ON_EVENT");
+
+    const [rows, event] = await Promise.all([
+        read(supabaseAdmin.from("matches").select("*").eq("event_id", String(eventId)).eq("umpire_id", req.umpire.id)),
+        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories").eq("id", eventId).maybeSingle()),
+    ]);
+    const leagues = (rows || []).some(isGroupRow) ? await loadLeagues(eventId) : [];
+    const bracketIds = [...new Set((rows || []).map((r) => r.bracket_id).filter(Boolean))];
+    const brackets = bracketIds.length
+        ? await read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").in("id", bracketIds))
+        : [];
+    const byId = new Map((brackets || []).map((b) => [String(b.id), b]));
+    const matches = (rows || [])
+        .map((row) => viewOf(buildContext(row, byId.get(String(row.bracket_id)) || null, event, leagues)))
+        .sort((x, y) =>
+            STATUS_ORDER.indexOf(x.status) - STATUS_ORDER.indexOf(y.status)
+            || x.category.localeCompare(y.category)
+            || x.roundIndex - y.roundIndex
+            || x.matchNumber - y.matchNumber);
+    const heats = await heatsForUmpire(req.umpire.id, eventId);
+    res.json({ success: true, event: event ? { id: event.id, name: event.name } : null, matches, heats });
+});
+
+// GET /api/umpire/matches/:matchId
+export const umpireMatch = handle("OPEN", async (req, res) => {
+    const ctx = await myMatch(req, res);
+    if (!ctx) return;
+    const view = viewOf(ctx);
+    const sides = sidesOf(ctx);
+    const ownMatch = sides.a && sides.b ? await umpirePlaysIn(sides, req.umpire.mobile, ctx.league?.rules?.teams || []) : false;
+    res.json({ success: true, match: { ...view, ownMatch } });
+});
+
+// PUT /api/umpire/matches/:matchId/draft  { sets | winner, updatedAt }
+export const umpireSaveDraft = handle("DRAFT", async (req, res) => {
+    const ctx = await myMatch(req, res);
+    if (!ctx || !(await writable(ctx, req, res))) return;
+    const draft = { ...cleanDraft(scoringOf(ctx), req.body), savedAt: now() };
+    const claimed = await claim(ctx.row, { umpire_draft: draft, umpire_draft_at: draft.savedAt });
+    if (!claimed) return refuse(res, 409, "This match was changed by someone else. Reload it to see the latest.", "STALE");
+    await invalidateMatchesCache(ctx.row.event_id);
+    res.json({ success: true, draft, updatedAt: claimed.updated_at });
+});
+
+// POST /api/umpire/matches/:matchId/submit  { sets | winner, updatedAt }
+export const umpireSubmit = handle("SUBMIT", async (req, res) => {
+    const ctx = await myMatch(req, res);
+    if (!ctx || !(await writable(ctx, req, res))) return;
+    const scoring = scoringOf(ctx);
+    const finished = finishedScore(scoring, req.body);
+    if (finished.error) return refuse(res, 400, finished.error, "SCORE_INCOMPLETE");
+
+    // Keep what was submitted as the draft until the result is in, and take the version.
+    const claimed = await claim(ctx.row, {
+        umpire_draft: { ...cleanDraft(scoring, req.body), savedAt: now() },
+        umpire_draft_at: now(),
+        ...missingPlayers(ctx.row, sidesOf(ctx)),
+    });
+    if (!claimed) return refuse(res, 409, "This match was changed by someone else. Reload it to see the latest.", "STALE");
+
+    const before = resultOf(ctx.row);
+    const done = await saveResult(ctx, scoring, finished);
+    if (!done.ok) return refuse(res, done.status >= 500 ? 500 : 400, done.message || "The result could not be saved. Please try again.", "NOT_SAVED");
+
+    await afterResult(ctx);
+    const [row] = await read(
+        supabaseAdmin.from("matches").update({ umpire_submitted_at: now(), umpire_draft: null, umpire_draft_at: null })
+            .eq("id", ctx.row.id).select("*")
+    );
+    await logScore({ row, action: "umpire_submit", by: umpireBy(req), before, after: resultOf(row) });
+    await invalidateMatchesCache(row.event_id);
+    res.json({ success: true, match: viewOf({ ...ctx, row }) });
+});
+
+// POST /api/umpire/matches/:matchId/outcome  { type, absent: "A" | "B" | "BOTH", sets?, note?, updatedAt }
+export const umpireOutcome = handle("OUTCOME", async (req, res) => {
+    const ctx = await myMatch(req, res);
+    if (!ctx || !(await writable(ctx, req, res, { needScoring: false }))) return;
+    const { type, absent, sets, note } = req.body || {};
+    if (!OUTCOMES.includes(type)) return refuse(res, 400, "Choose Walkover, Retired or Disqualified.");
+    const sides = sidesOf(ctx);
+    const who = String(absent || "").toUpperCase();
+    if (!["A", "B", "BOTH"].includes(who)) return refuse(res, 400, "Choose which player the result applies to.");
+
+    const claimed = await claim(ctx.row, {});
+    if (!claimed) return refuse(res, 409, "This match was changed by someone else. Reload it to see the latest.", "STALE");
+
+    const before = resultOf(ctx.row);
+    const done = await runHandler(recordMatchOutcome, {
+        params: { matchId: ctx.row.id },
+        body: {
+            type,
+            ...(who === "BOTH" ? { bothAbsent: true } : { absentPlayerId: entrantId(who === "A" ? sides.a : sides.b) }),
+            ...(type !== "WALKOVER" && Array.isArray(sets) ? { sets } : {}),
+            note: `Umpire ${req.umpire.name}${note ? `: ${String(note).trim().slice(0, 250)}` : ""}`,
+        },
+    });
+    if (done.status !== 200 || !done.body?.success) return refuse(res, done.status >= 500 ? 500 : 400, done.body?.message || "The result could not be saved.");
+    await afterResult(ctx);
+
+    const [row] = await read(
+        supabaseAdmin.from("matches").update({ umpire_submitted_at: now(), umpire_draft: null, umpire_draft_at: null })
+            .eq("id", ctx.row.id).select("*")
+    );
+    await logScore({ row, action: "umpire_outcome", by: umpireBy(req), before, after: resultOf(row), reason: note ? String(note).slice(0, MAX_REASON) : null });
+    res.json({ success: true, match: viewOf({ ...ctx, row }) });
+});
+
+/** Counts per event for the umpire home: still to score / done. */
+export const umpireMatchCounts = async (umpireId) => {
+    const heats = await heatsForUmpire(umpireId);
+    const { data, error } = await supabaseAdmin.from("matches").select("event_id, status").eq("umpire_id", umpireId);
+    if (error) {
+        // Before the migration the column does not exist: no counts, home still works.
+        if (error.code === "42703" || error.code === "PGRST204") return new Map();
+        throw error;
+    }
+    const counts = new Map();
+    for (const r of [...(data || []), ...heats.map((h) => ({ event_id: h.eventId, status: h.status === "done" ? "COMPLETED" : "" }))]) {
+        const key = String(r.event_id);
+        if (!counts.has(key)) counts.set(key, { toScore: 0, done: 0 });
+        counts.get(key)[r.status === "COMPLETED" ? "done" : "toScore"]++;
+    }
+    return counts;
+};
+
+// ─── Admin: giving matches to umpires ────────────────────────────────────────
+
+const adminBy = async (user) => {
+    const u = await read(supabaseAdmin.from("users").select("name").eq("id", user.id).maybeSingle());
+    return { role: user.role, id: user.id, name: u?.name || "Admin" };
+};
+
+const umpireForEvent = async (umpireId, eventId) => {
+    const umpire = await read(supabaseAdmin.from("umpires").select("id, name, active").eq("id", umpireId).maybeSingle());
+    if (!umpire) return { error: [404, "Umpire not found."] };
+    if (!umpire.active) return { error: [409, "This umpire is turned off."] };
+    if (!(await onPanel(eventId, umpireId))) return { error: [409, "Add this umpire on the event's Umpires tab first."] };
+    return { umpire };
+};
+
+const cleanCourt = (value) => {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_COURT);
+    return text || null;
+};
+
+/** Changes umpire and/or court on one loaded match. Returns [status, message] on refusal. */
+const assignOne = async (ctx, { setUmpire, umpireId, setCourt, court }, by) => {
+    const { row } = ctx;
+    const reason = notForUmpires(ctx);
+    if (reason) return { refused: [400, reason] };
+    const updates = {};
+    let umpireName = null;
+    if (setUmpire) {
+        const next = umpireId ? String(umpireId) : null;
+        if (String(row.umpire_id || "") !== String(next || "")) {
+            if (row.status === "COMPLETED") return { refused: [409, "This match already has a result."] };
+            if (next) {
+                const found = await umpireForEvent(next, row.event_id);
+                if (found.error) return { refused: found.error };
+                umpireName = found.umpire.name;
+            }
+            Object.assign(updates, { umpire_id: next, umpire_draft: null, umpire_draft_at: null });
+        }
+    }
+    if (setCourt) {
+        const c = cleanCourt(court);
+        if ((row.court || null) !== c) updates.court = c;
+    }
+    if (Object.keys(updates).length === 0) return { row };
+    const [saved] = await read(supabaseAdmin.from("matches").update({ ...updates, updated_at: now() }).eq("id", row.id).select("*"));
+    if ("umpire_id" in updates) {
+        await logScore({
+            row: saved,
+            action: updates.umpire_id ? "assign" : "unassign",
+            by,
+            before: { umpireId: row.umpire_id || null },
+            after: { umpireId: updates.umpire_id, umpireName },
+        });
+    }
+    return { row: saved };
+};
+
+// PATCH /api/admin/umpire-assignments/:matchId  { umpireId?: string | null, court?: string }
+export const assignMatchUmpire = handle("ASSIGN", async (req, res) => {
+    const ctx = await loadMatchContext(req.params.matchId);
+    if (!ctx) return refuse(res, 404, "Match not found.");
+    const body = req.body || {};
+    const result = await assignOne(ctx, {
+        setUmpire: "umpireId" in body, umpireId: body.umpireId,
+        setCourt: "court" in body, court: body.court,
+    }, await adminBy(req.user));
+    if (result.refused) return refuse(res, result.refused[0], result.refused[1]);
+    await invalidateMatchesCache(ctx.row.event_id);
+    res.json({ success: true, match: result.row });
+});
+
+// POST /api/admin/umpire-assignments  { eventId, matchIds: [], umpireId: string | null }
+// A whole round at once. Matches that already have a result, byes, and
+// matches that are not for umpires are skipped and listed.
+export const assignMatchesUmpire = handle("ASSIGN MANY", async (req, res) => {
+    const { matchIds, umpireId } = req.body || {};
+    const eventId = await resolveEventIdByIdentifier(req.body?.eventId);
+    if (eventId == null) return refuse(res, 404, "Event not found.");
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!Array.isArray(matchIds) || matchIds.length === 0 || matchIds.length > 256 || !matchIds.every((id) => UUID.test(String(id)))) {
+        return refuse(res, 400, "Choose the matches to assign.");
+    }
+    if (umpireId) {
+        const found = await umpireForEvent(String(umpireId), eventId);
+        if (found.error) return refuse(res, found.error[0], found.error[1]);
+    }
+    const rows = await read(supabaseAdmin.from("matches").select("*").in("id", matchIds.map(String)));
+    if ((rows || []).some((r) => String(r.event_id) !== String(eventId))) return refuse(res, 400, "Some of these matches belong to another event.");
+
+    const [event, brackets] = await Promise.all([
+        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories").eq("id", eventId).maybeSingle()),
+        read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").in("id", [...new Set(rows.map((r) => r.bracket_id).filter(Boolean))])),
+    ]);
+    const byId = new Map((brackets || []).map((b) => [String(b.id), b]));
+    const by = await adminBy(req.user);
+    let changed = 0;
+    const skipped = [];
+    for (const row of rows) {
+        const ctx = buildContext(row, byId.get(String(row.bracket_id)) || null, event);
+        if (row.status === "COMPLETED" || row.status === "BYE") { skipped.push({ matchId: row.id, reason: "already decided" }); continue; }
+        const result = await assignOne(ctx, { setUmpire: true, umpireId: umpireId || null }, by);
+        if (result.refused) skipped.push({ matchId: row.id, reason: result.refused[1] });
+        else if (result.row !== row) changed++;
+    }
+    await invalidateMatchesCache(eventId);
+    res.json({ success: true, changed, skipped });
+});
+
+/** Takes the umpire off their unfinished matches (removed from an event, or turned off). */
+export const unassignUnfinished = async ({ umpireId, eventId = null }) => {
+    const heats = await unassignHeats({ umpireId, eventId });
+    let query = supabaseAdmin.from("matches").update({ umpire_id: null, updated_at: now() })
+        .eq("umpire_id", umpireId).neq("status", "COMPLETED");
+    if (eventId != null) query = query.eq("event_id", String(eventId));
+    const { data, error } = await query.select("id, event_id");
+    if (error) {
+        if (error.code === "42703" || error.code === "PGRST204") return heats; // before the migration
+        throw error;
+    }
+    for (const e of new Set((data || []).map((r) => r.event_id))) await invalidateMatchesCache(e);
+    return (data || []).length + heats;
+};
+
+// ─── Admin: correcting a finished result ─────────────────────────────────────
+
+const saveBracket = async (bracket) => {
+    const { error } = await supabaseAdmin.from("event_brackets")
+        .update({ bracket_data: bracket.bracket_data, draw_data: bracket.bracket_data, updated_at: now() })
+        .eq("id", bracket.id);
+    if (error) throw error;
+};
+
+// POST /api/admin/match-corrections/:matchId  { sets | winner, reason }
+// Same winner: the score is replaced. Different winner: only while the next
+// match has no result; the old winner is taken out of it and the new one put in.
+export const correctMatchResult = handle("CORRECT", async (req, res) => {
+    const ctx = await loadMatchContext(req.params.matchId);
+    if (!ctx) return refuse(res, 404, "Match not found.");
+    const { row } = ctx;
+    const reason = String(req.body?.reason || "").trim();
+    if (reason.length < 5) return refuse(res, 400, "Write the reason for the correction (at least 5 letters).");
+    if (row.status !== "COMPLETED") return refuse(res, 409, "Only a finished match can be corrected.");
+    if (row.score?.outcome) return refuse(res, 409, "This is a walkover, retired or disqualified result. Use Undo on it instead.");
+    const notHere = notForUmpires(ctx);
+    if (notHere) return refuse(res, 400, notHere);
+
+    const sides = sidesOf(ctx);
+    if (!sides.a || !sides.b) return refuse(res, 409, "The players of this match are not known.");
+    const scoring = scoringOf(ctx);
+    const finished = finishedScore(scoring, req.body);
+    if (finished.error) return refuse(res, 400, finished.error);
+
+    const oldWinner = sideOfWinner(row, sides);
+    const winnerChanged = finished.winner !== oldWinner;
+    const before = resultOf(row);
+    const by = await adminBy(req.user);
+
+    // What has to be taken back out of the draw before the new score goes in.
+    let revert = null; // the bracket match whose winner is withdrawn
+    if (ctx.kind === "knockout" && winnerChanged) {
+        if (await nextMatchHasResult(ctx)) return refuse(res, 409, NEXT_PLAYED, "NEXT_PLAYED");
+        revert = ctx.found.match;
+    }
+    if (ctx.kind === "tie") {
+        const tie = tieInBracket(ctx);
+        if (tie?.winner) {
+            const swapped = (await tieRows(ctx)).map((r) => (r.id === row.id
+                ? { ...r, score: scoreOf(finished), winner: finished.winner ? entrantId(finished.winner === "A" ? sides.a : sides.b) : null }
+                : r));
+            if (tieWinner(swapped) !== teamIdOf(tie[tie.winner])) {
+                const next = tie.winnerTo ? findInBracket(ctx.rounds, tie.winnerTo) : null;
+                if (next) {
+                    const winnerTeam = teamIdOf(tie[tie.winner]);
+                    const later = await read(supabaseAdmin.from("matches").select("player_a, player_b").eq("bracket_id", ctx.bracket.id).eq("round_name", next.round.name));
+                    if (next.match.winner || (later || []).some((m) => [m.player_a?.teamId, m.player_b?.teamId].map(String).includes(winnerTeam))) {
+                        return refuse(res, 409, "The winning team's next round is already set up, so the tie's winner cannot change.", "NEXT_PLAYED");
+                    }
+                }
+                revert = tie;
+            }
+        }
+    }
+
+    if (revert) {
+        const rows = await read(supabaseAdmin.from("matches").select("bracket_match_id, status, score").eq("bracket_id", ctx.bracket.id));
+        const played = new Set((rows || []).filter((m) => m.status === "COMPLETED" && !m.score?.outcome?.auto && String(m.bracket_match_id) !== String(revert.id)).map((m) => String(m.bracket_match_id)));
+        const reverted = revertOutcome(ctx.rounds, revert.id, (id) => played.has(id));
+        if (!reverted.ok) return refuse(res, 409, reverted.message, "NEXT_PLAYED");
+        await saveBracket(ctx.bracket);
+        const touched = reverted.touched.filter((id) => id !== String(revert.id));
+        await mirrorBracketMatches({ bracket: ctx.bracket, matchIds: touched, eventId: row.event_id, categoryId: row.category_id });
+        if (touched.length) {
+            // A draft typed for the old pairing no longer applies.
+            await read(supabaseAdmin.from("matches").update({ umpire_draft: null, umpire_draft_at: null })
+                .eq("bracket_id", ctx.bracket.id).in("bracket_match_id", touched).select("id"));
+        }
+    }
+    // A knockout match is scored afresh when its winner changes.
+    const reopen = ctx.kind !== "group" && winnerChanged;
+    if (reopen) await read(supabaseAdmin.from("matches").update({ status: "SCHEDULED", winner: null, score: null, updated_at: now() }).eq("id", row.id).select("id"));
+
+    const done = await saveResult(ctx, scoring, finished);
+    if (!done.ok) {
+        if (reopen) {
+            // Put the old result back rather than leave the match open.
+            await read(supabaseAdmin.from("matches").update({ status: "COMPLETED", winner: row.winner ?? null, score: row.score ?? null, updated_at: now() }).eq("id", row.id).select("id"));
+        }
+        return refuse(res, 400, done.message || "The correction could not be saved.");
+    }
+    await afterResult(ctx);
+
+    const saved = await read(supabaseAdmin.from("matches").select("*").eq("id", row.id).maybeSingle());
+    await logScore({ row: saved, action: "admin_correct", by, before, after: resultOf(saved), reason: reason.slice(0, MAX_REASON) });
+    await invalidateMatchesCache(row.event_id);
+    res.json({ success: true, match: saved, winnerChanged });
+});
+
+// GET /api/admin/match-score-log/:matchId
+// The match's history, plus what a correction form needs.
+export const matchScoreLog = handle("LOG", async (req, res) => {
+    const ctx = await loadMatchContext(req.params.matchId);
+    if (!ctx) return refuse(res, 404, "Match not found.");
+    const view = viewOf(ctx);
+    const rows = await read(supabaseAdmin.from("match_score_log").select("*").eq("match_id", req.params.matchId).order("created_at", { ascending: false }));
+    res.json({
+        success: true,
+        match: { a: view.a, b: view.b, scoring: view.scoring, result: view.result },
+        log: (rows || []).map((r) => ({
+            id: r.id,
+            action: r.action,
+            by: { role: r.by_role, name: r.by_name },
+            before: r.before ? { ...r.before, text: scoreText(r.before.score) } : null,
+            after: r.after ? { ...r.after, text: scoreText(r.after.score) } : null,
+            reason: r.reason,
+            at: r.created_at,
+        })),
+    });
+});

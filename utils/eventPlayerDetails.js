@@ -81,7 +81,7 @@ export const assertPlayerDetails = async (event, userId) => {
 
 /**
  * Saves what was typed on the registration page or the dashboard. Address
- * details only fill empty profile fields (changing one is done in the profile);
+ * details are the player's profile fields, so a change here changes the profile;
  * the T-shirt size can be changed until it locks.
  */
 export const savePlayerDetails = async (event, userId, body) => {
@@ -89,10 +89,14 @@ export const savePlayerDetails = async (event, userId, body) => {
     if (needs.address.length > 0 && body?.address) {
         const user = await loadUser(userId);
         const updates = {};
-        for (const { key } of needs.address) {
+        for (const { key, mode } of needs.address) {
+            // Only what was typed: a field left as it was is not sent.
+            if (body.address[key] === undefined) continue;
             const { column, clean } = ADDRESS_DETAILS[key];
-            const value = clean(body.address[key]);
-            if (value && !String(user?.[column] ?? "").trim()) updates[column] = value;
+            const value = clean(body.address[key]) || null;
+            // A compulsory detail is never blanked.
+            if (!value && mode === "mandatory") continue;
+            if (String(value ?? "") !== String(user?.[column] ?? "").trim()) updates[column] = value;
         }
         if (Object.keys(updates).length > 0) {
             const { error } = await supabaseAdmin.from("users").update(updates).eq("id", userId);

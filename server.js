@@ -31,6 +31,7 @@ import publicRoutes from "./routes/publicRoutes.js";
 import venueRoutes from "./routes/venueRoutes.js";
 import teamRoutes from "./routes/teamRoutes.js";
 import whatsappRoutes from "./routes/whatsappRoutes.js";
+import umpireRoutes, { adminUmpireRoutes } from "./routes/umpireRoutes.js";
 import { mountSwagger } from "./docs/swagger.js";
 
 dotenv.config({ quiet: true });
@@ -64,11 +65,13 @@ app.use("/api/auth", googleSyncRoutes);
 app.use("/api/events", eventRoutes);
 app.use("/api/payment", paymentRoutes); // Mounted Payment Routes
 app.use("/api/cart", cartRoutes);
+app.use("/api/umpire", umpireRoutes); // Umpire sign-in and umpire-only pages
 app.use("/api/analytics", analyticsRoutes); // Public, unauthenticated ingest from the player site
 // Mounted ahead of the generic /api/admin routers so the more specific prefix
 // always wins, regardless of what path patterns those routers grow later.
 app.use("/api/admin/analytics", adminAnalyticsRoutes);
 app.use("/api/admin/matches", matchRoutes); // Scoreboard Matches Routes (Prioritized)
+app.use("/api/admin", adminUmpireRoutes); // Umpire accounts + event umpire panels
 app.use("/api/admin", leagueRoutes); // League routes (must be before bracket/admin to match /events/.../league)
 app.use("/api/admin", bracketRoutes); // Bracket Management Routes
 app.use("/api/admin", adminRoutes);

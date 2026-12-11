@@ -343,26 +343,45 @@ export const invitePlayer = handle("INVITE PLAYER", async (req, res) => {
 const SEARCH_RESULTS = 10;
 const SEARCH_HELP = "Enter a Player ID, a full 10-digit mobile number, or at least 3 letters of the name.";
 
-/** What was typed: a mobile number, a Player ID or a name. */
-const searchOf = (value) => {
+const HELP_BY = {
+    code: "Enter a Player ID, for example P1234.",
+    name: "Enter at least 3 letters of the name.",
+    mobile: "Enter a full 10-digit mobile number.",
+};
+
+/**
+ * What was typed: a mobile number, a Player ID or a name. `only` is the one the
+ * account chose to search by; without it (an older page) it is worked out.
+ */
+const searchOf = (value, only) => {
     const text = String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
-    const mobile = /^[\d\s()+-]+$/.test(text) ? normalizeIndianMobile(text) : null;
-    if (mobile) return { by: "mobile", mobile, text };
-    const code = cleanPlayerCode(text);
-    if (code) return { by: "code", code, text: code };
+    if (!only || only === "mobile") {
+        // Chosen outright, any 10 digits are looked up exactly as stored.
+        const mobile = /^[\d\s()+-]+$/.test(text)
+            ? normalizeIndianMobile(text) || (only && /^\d{10}$/.test(text) ? text : null)
+            : null;
+        if (mobile) return { by: "mobile", mobile, text };
+        if (only) return null;
+    }
+    if (!only || only === "code") {
+        const code = cleanPlayerCode(text);
+        if (code) return { by: "code", code, text: code };
+        if (only) return null;
+    }
     // Letters and digits only, so nothing typed can change the filter.
     const words = text.split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean).slice(0, 4);
     return words.join("").length >= 3 ? { by: "name", words, text } : null;
 };
 
-// POST /api/institute/players/search  { query }
+// POST /api/institute/players/search  { query, by?: "code" | "name" | "mobile" }
 // Shows other people's records, so only what tells two players apart: no full
 // date of birth, no full mobile, no email or Aadhaar. Limited per account.
 export const searchPlayers = handle("SEARCH PLAYERS", async (req, res) => {
     const account = await approvedAccount(req, res);
     if (!account) return;
-    const search = searchOf(req.body?.query);
-    if (!search) return refuse(res, 400, SEARCH_HELP);
+    const only = Object.hasOwn(HELP_BY, req.body?.by) ? req.body.by : null;
+    const search = searchOf(req.body?.query, only);
+    if (!search) return refuse(res, 400, only ? HELP_BY[only] : SEARCH_HELP);
     if (!(await takeAttempt(`player-search:${account.id}`, 100, 600))) {
         return refuse(res, 429, "Too many searches. Please wait a few minutes and try again.");
     }

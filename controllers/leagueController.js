@@ -1,3 +1,4 @@
+import { keepUmpireHeats } from "./umpireHeatController.js";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { invalidateMatchesCache } from "../utils/matchesCache.js";
@@ -270,10 +271,15 @@ export const saveLeagueConfig = async (req, res) => {
         if (isHeatConfig && categoryIdValue) {
             const { data: existingByCategoryId } = await supabaseAdmin
                 .from("leagues")
-                .select("id")
+                .select("id, rules")
                 .eq("event_id", eventId)
                 .eq("category_id", categoryIdValue)
                 .maybeSingle();
+
+            // A screen opened before an umpire submitted a heat must not undo it.
+            if (Array.isArray(cleanedRules.heats)) {
+                upsertPayload.rules = { ...cleanedRules, heats: keepUmpireHeats(existingByCategoryId?.rules?.heats, cleanedRules.heats) };
+            }
 
             if (existingByCategoryId?.id) {
                 ({ data, error } = await supabaseAdmin

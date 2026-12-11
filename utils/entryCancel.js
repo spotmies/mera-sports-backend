@@ -47,6 +47,27 @@ const tellTeamOnWhatsApp = async ({ reg, team, eventName, label }) => {
     }
 };
 
+/**
+ * WhatsApp to one player about their cancellation request, on the approved
+ * `registration_status` template. Never fails the caller.
+ */
+export const tellPlayerOnWhatsApp = async ({ playerId, registrationNo, eventName, status }) => {
+    try {
+        const { data: u, error } = await supabaseAdmin
+            .from("users").select("first_name, last_name, mobile").eq("id", playerId).maybeSingle();
+        if (error) throw error;
+        if (!u?.mobile) return;
+        await sendRegistrationStatusWhatsApp(u.mobile, {
+            playerName: `${u.first_name || ""} ${u.last_name || ""}`.trim() || "Player",
+            registrationNo,
+            eventName,
+            status,
+        });
+    } catch (err) {
+        console.error("Cancellation WhatsApp:", err?.message || err);
+    }
+};
+
 const httpError = (message, code, statusCode) => Object.assign(new Error(message), { code, statusCode });
 
 /**
@@ -143,6 +164,12 @@ export const cancelEntry = async ({ reg, event, team = null, actorId, actorName 
 
     // Not awaited: the entry is already cancelled.
     if (team && by === "admin") void tellTeamOnWhatsApp({ reg, team, eventName, label });
+    else if (requested) {
+        void tellPlayerOnWhatsApp({
+            playerId: reg.player_id, registrationNo: reg.registration_no, eventName,
+            status: `Cancelled. The organiser approved your cancellation request (${label})`,
+        });
+    }
 
     return { registrationNo: reg.registration_no, category: label };
 };

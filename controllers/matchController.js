@@ -3028,7 +3028,8 @@ export const getPublicMatches = async (req, res) => {
             // Fetch League Matches
             let matchQuery = supabaseAdmin
                 .from('matches')
-                .select('id, round_name, match_index, player_a, player_b, score, status, winner, updated_at, category_id, event_id')
+                // umpire_id / umpire_draft only become the in_progress flag (see below).
+                .select('id, round_name, match_index, player_a, player_b, score, status, winner, updated_at, category_id, event_id, umpire_id, umpire_draft')
                 .eq('event_id', eventId)
                 .eq('round_name', 'LEAGUE')
                 .order('match_index', { ascending: true });
@@ -3042,7 +3043,7 @@ export const getPublicMatches = async (req, res) => {
                 throw leagueError;
             }
 
-            const leaguePayload = { success: true, matches: leagueMatches || [] };
+            const leaguePayload = { success: true, matches: withoutOutcomeNotes(leagueMatches) };
             void cacheSet(cacheKey, leaguePayload, MATCHES_CACHE_TTL); // fire-and-forget: a cache write must not delay the response
             return res.status(200).json(leaguePayload);
         }
@@ -3066,7 +3067,8 @@ export const getPublicMatches = async (req, res) => {
         // filtering on idx_matches_event_category. Same rows, same order,
         // same response shape.
         // ---------------------------------------------------------------
-        const matchSelect = 'id, round_name, match_index, bracket_match_id, player_a, player_b, score, status, winner, updated_at, category_id, event_id';
+        // The two umpire columns only become the `in_progress` flag; withoutOutcomeNotes removes them.
+        const matchSelect = 'id, round_name, match_index, bracket_match_id, player_a, player_b, score, status, winner, updated_at, category_id, event_id, umpire_id, umpire_draft';
 
         // THIS IS A PUBLIC ENDPOINT — nothing unpublished may leave it.
         //
