@@ -127,10 +127,12 @@ const eventLoader = () => {
  * @param {object[]} args.selections   from normalizeSelections
  * @param {boolean} [args.paid]        a QR payment already made: as for a player,
  *        a place filled or a last date passed since does not refuse it
+ * @param {boolean} [args.override]    a super admin adding players: a closed or
+ *        full category does not refuse (age, gender, duplicates still do)
  * @returns {{ lines: object[], working: Map }} `working` holds, per event id, the
  *        event's entries with the accepted choices added
  */
-export const evaluateSelections = async ({ roster, selections, paid = false }) => {
+export const evaluateSelections = async ({ roster, selections, paid = false, override = false }) => {
     const loadEvent = eventLoader();
     const working = new Map();
     const lines = [];
@@ -162,7 +164,7 @@ export const evaluateSelections = async ({ roster, selections, paid = false }) =
         const isTeam = isTeamMatchType(cat.matchType);
         if (!isTeam && players.length !== 1) { no(`"${line.label}" is entered by one player.`, "TEAM_SIZE"); continue; }
         if (isTeam && players.length < 2) { no(`Choose the ${/doubles/i.test(cat.matchType) ? "partner" : "team members"} for "${line.label}".`, "TEAM_REQUIRED"); continue; }
-        if (!paid && isClosed(event, cat)) { no(closedMessage(line.label), "CATEGORY_CLOSED"); continue; }
+        if (!paid && !override && isClosed(event, cat)) { no(closedMessage(line.label), "CATEGORY_CLOSED"); continue; }
 
         if (!working.has(event.id)) working.set(event.id, [...(await loadActiveEventEntries(event))]);
         const entries = working.get(event.id);
@@ -196,7 +198,8 @@ export const evaluateSelections = async ({ roster, selections, paid = false }) =
                 userId: captain.id,
                 payingUser: captain,
                 entries: [{ categoryId: String(cat.id), teamId }],
-                ignoreSlots: paid,
+                ignoreSlots: paid || override,
+                ignoreClosed: override,
                 payerName: namedPlayer(captain),
                 activeEntries: entries,
                 unsavedTeams: unsaved,

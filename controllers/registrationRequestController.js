@@ -10,6 +10,7 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { cancelEntry, tellPlayerOnWhatsApp } from "../utils/entryCancel.js";
+import { invalidateDashboardCache } from "../utils/dashboardCache.js";
 import { hasRefunds } from "../utils/entryRefunds.js";
 import { assertCanReplace } from "../utils/registrationReplace.js";
 import { badRequestBody } from "../utils/registrationRules.js";
@@ -78,6 +79,9 @@ export const createRequest = async ({ req, reg, event, team, kind, approver, lab
         if (tableMissing(error)) throw unavailable();
         throw error;
     }
+
+    // A refusal shown on the player's entry no longer applies.
+    await invalidateDashboardCache(req.user.id);
 
     const eventName = event.name || "an event";
     if (approver === "partner") {
@@ -319,6 +323,7 @@ export const declineRequest = async (req, res) => {
         const request = await loadPending(req, res, askedOfMe(req));
         if (!request) return;
         if (!(await close(request, "declined", req.user.id))) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
+        await invalidateDashboardCache(request.requested_by);
         await tellRequester(request, "Your request was declined",
             isSinglesOffer(request)
                 ? `${request.new_player_name} declined your entry: ${describe(request)}. Your entry is unchanged.`
@@ -376,6 +381,7 @@ export const rejectRequest = async (req, res) => {
         if (!request) return;
         const note = String(req.body?.note || "").trim().slice(0, 500) || null;
         if (!(await close(request, "declined", req.user.id, note))) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
+        await invalidateDashboardCache(request.requested_by);
         await tellRequester(request, "Your request was not approved",
             `The organiser did not approve your ${request.kind === "cancel" ? "cancellation" : "replacement"} request: ${describe(request)}.${note ? ` Note: ${note}` : ""} Your entry is unchanged.`, "warning");
         if (request.kind === "cancel") {

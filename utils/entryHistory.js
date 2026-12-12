@@ -128,3 +128,42 @@ export const loadEntryHistory = async (userId, registrations) => {
         return EMPTY;
     }
 };
+
+/**
+ * Entries whose latest cancel / replacement request was refused, so the card
+ * can say so. A newer request (or its approval) takes the message away.
+ */
+export const loadRefusedRequests = async (userId, registrations) => {
+    const refused = new Map();
+    const ids = registrations.map((r) => r.id);
+    if (ids.length === 0) return refused;
+    const { data, error } = await supabaseAdmin
+        .from("registration_requests")
+        .select("registration_id, kind, approver, status, new_player_name, decision_note, decided_at, created_at")
+        .eq("requested_by", userId)
+        .in("registration_id", ids)
+        .order("created_at", { ascending: false });
+    // The dashboard works without this (also before the table exists).
+    if (error) {
+        console.error("Could not read refused requests:", error.message);
+        return refused;
+    }
+    const seen = new Set();
+    for (const r of data || []) {
+        const key = String(r.registration_id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (r.status !== "declined") continue;
+        refused.set(key, {
+            refused_request: {
+                kind: r.kind,
+                // 'partner': the new player said no; 'admin': the organiser.
+                by: r.approver,
+                newPlayerName: r.new_player_name,
+                note: r.decision_note,
+                decidedAt: r.decided_at,
+            },
+        });
+    }
+    return refused;
+};

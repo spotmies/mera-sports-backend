@@ -6,6 +6,7 @@ process.env.UV_THREADPOOL_SIZE = '16';
 
 import compression from "compression";
 import { invalidateReadCacheOnWrite } from "./middleware/responseCache.js";
+import { realtimeOnWrite } from "./middleware/realtimeOnWrite.js";
 import cors from "cors";
 import dotenv from "dotenv";
 import express from "express";
@@ -58,6 +59,7 @@ app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ limit: "15mb", extended: true }));
 // After any successful write, drop the public GET cache (see middleware/responseCache.js).
 app.use("/api", invalidateReadCacheOnWrite);
+app.use("/api", realtimeOnWrite); // pings connected clients after a write that changes what they show
 app.use("/api/player", playerDashboardRoutes);
 app.use("/api/contact", contactRoutes);
 app.use("/api/auth", authRoutes);

@@ -45,6 +45,12 @@ export const loadChangeNotes = async (entries) => {
         changes.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
         for (const c of changes) {
             const id = String(c.registration_id);
+            if (c.kind === "admin_add") {
+                const added = formatDateIST(c.created_at, "");
+                if (!notes.has(id)) notes.set(id, []);
+                notes.get(id).push({ category: c.category_label || "", text: `Added by admin${added ? ` on ${added}` : ""}.${c.reason ? ` ${c.reason}` : ""}` });
+                continue;
+            }
             const replaced = c.kind === "replace_player";
             const asked = replaced
                 ? requests.some((r) => r.kind === "replace" && String(r.registration_id) === id && String(r.new_player_id) === String(c.to_player_id))

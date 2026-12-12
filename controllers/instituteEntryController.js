@@ -237,7 +237,7 @@ const plansFrom = (lines, selections, documents) => {
 // ── Recording ───────────────────────────────────────────────────────────────
 
 /** The pair / team of an entry: the captain's saved one with these players, else a new one. */
-const saveTeam = async (spec, created) => {
+export const saveTeam = async (spec, created) => {
     const existing = await findSameTeam(spec.captain_id, spec.sport, spec.members);
     if (existing) return existing.id;
     const { existingId: _ignored, ...team } = spec;

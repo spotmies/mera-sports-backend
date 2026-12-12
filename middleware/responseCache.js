@@ -53,12 +53,15 @@ export const cacheRoute = (name, ttlSeconds) => async (req, res, next) => {
     next();
 };
 
-const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+/** Clears every cached public read. Realtime pings wait for this, so a client that asks again never gets the old copy. */
+export const clearReadCache = () => cacheDel(`${NS}*`);
+
+export const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 export const invalidateReadCacheOnWrite = (req, res, next) => {
     if (WRITE_METHODS.has(req.method)) {
         res.on("finish", () => {
-            if (res.statusCode < 400) void cacheDel(`${NS}*`);
+            if (res.statusCode < 400) void clearReadCache();
         });
     }
     next();

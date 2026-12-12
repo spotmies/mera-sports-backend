@@ -14,7 +14,7 @@ import { uploadBase64 } from "../utils/uploadHelper.js";
 import { cleanFlatBuildingWing, cleanTshirtSize, normalizeGender } from "../utils/playerProfileFields.js";
 import { getFamily, getFamilyUsers, inSameFamily, leaveFamily, STORED_RELATION } from "../utils/family.js";
 import { firstPassword, validDob, dobPassword as defaultPassword } from "../utils/dobPassword.js";
-import { loadEntryHistory } from "../utils/entryHistory.js";
+import { loadEntryHistory, loadRefusedRequests } from "../utils/entryHistory.js";
 import { ADDRESS_DETAILS } from "../utils/eventPlayerDetails.js";
 import { logProfileChanges } from "../utils/profileChangeLog.js";
 
@@ -234,7 +234,9 @@ export const getPlayerDashboard = async (req, res) => {
 
         // Entries the player was replaced on or added to, and who cancelled the cancelled ones.
         const { replacedEntries, cancelledBy, addedBy } = await loadEntryHistory(userId, detailedRegistrations);
+        const refused = await loadRefusedRequests(userId, detailedRegistrations);
         for (const reg of detailedRegistrations) {
+            Object.assign(reg, refused.get(String(reg.id)));
             Object.assign(reg, cancelledBy.get(String(reg.id)));
             Object.assign(reg, addedBy.get(String(reg.id)));
         }

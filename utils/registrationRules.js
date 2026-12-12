@@ -636,7 +636,7 @@ export const entriesFromRequest = (body) => {
  *                  earlier in the same payment added
  *   unsavedTeams   Map id -> team for a pair / squad not written yet
  */
-export const validateRegistrationEntries = async ({ event, userId, payingUser, entries, ignoreSlots = false, payerName = null, activeEntries: loadedEntries = null, unsavedTeams = null }) => {
+export const validateRegistrationEntries = async ({ event, userId, payingUser, entries, ignoreSlots = false, ignoreClosed = false, payerName = null, activeEntries: loadedEntries = null, unsavedTeams = null }) => {
     if (!Array.isArray(entries) || entries.length === 0) {
         throw badRequest("Select at least one category");
     }
@@ -678,7 +678,7 @@ export const validateRegistrationEntries = async ({ event, userId, payingUser, e
         );
     }
 
-    assertCategoriesOpen(event, resolved.map((r) => r.cat.id));
+    if (!ignoreClosed) assertCategoriesOpen(event, resolved.map((r) => r.cat.id));
     const ageYear = eventAgeYear(event);
     assertPlayerEligible(payingUser, resolved.map((r) => r.cat), payerName, ageYear);
 

@@ -58,6 +58,7 @@ import {
     getSettings, updateSettings
 } from "../controllers/settingsController.js";
 import { getRegistrationChanges, replaceRegistrationPlayer } from "../controllers/registrationChangeController.js";
+import { addEntries, getAddEntryOptions, previewEntries } from "../controllers/adminAddEntryController.js";
 import { adminCancelEntry, approveRequest, listEventRequests, rejectRequest } from "../controllers/registrationRequestController.js";
 import { fromBody, fromQuery, fromRow, requireEventAccess } from "../middleware/eventAccess.js";
 import { requirePermission, requireSuperAdmin, verifyAdmin } from "../middleware/rbacMiddleware.js";
@@ -144,6 +145,11 @@ router.post("/entry-refunds/:id/mark-refunded", verifyAdmin, requireEventAccess(
 router.put("/transactions/:id/verify", verifyAdmin, registrationEvent, verifyTransaction);
 router.put("/transactions/:id/reject", verifyAdmin, registrationEvent, rejectTransaction);
 router.post("/transactions/bulk-update", verifyAdmin, bulkUpdateTransactions);
+
+/* ================= ADD PLAYERS (superadmin only) ================= */
+router.get("/add-entries/options", superOnly, getAddEntryOptions);
+router.post("/add-entries/preview", superOnly, previewEntries);
+router.post("/add-entries", superOnly, addEntries);
 
 /* ================= REGISTRATION CHANGES ================= */
 // Replace the player on a singles entry (before registration closes); history of an entry.
