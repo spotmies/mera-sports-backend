@@ -15,6 +15,7 @@
  */
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { entrantId, liveOutcome } from "./matchOutcome.js";
+import { cleanMobileDigits } from "./phone.js";
 
 export const MAX_SCORE = 9999;
 const MAX_SETS = 9;
@@ -356,6 +357,20 @@ const idsIn = (value, out = new Set(), depth = 0) => {
 const digits = (m) => String(m || "").replace(/\D/g, "").slice(-10);
 
 /**
+ * True when any value saved on an entrant is this mobile number, however it was typed
+ * ("98765 43210", "+91 98765-43210", "098765 43210"). A value counts only when the WHOLE value
+ * is a phone number, so ten digits inside a longer id or timestamp never match by accident.
+ */
+const holdsMobile = (value, mine, depth = 0) => {
+    if (value == null || depth > 8) return false;
+    if (Array.isArray(value)) return value.some((v) => holdsMobile(v, mine, depth + 1));
+    if (typeof value === "object") return Object.values(value).some((v) => holdsMobile(v, mine, depth + 1));
+    const text = String(value).trim();
+    if (!/^[\d\s+()-]+$/.test(text)) return false;
+    return cleanMobileDigits(text) === mine;
+};
+
+/**
  * True when someone playing uses the umpire's mobile number. `extra` is any
  * further list of entrants to look through (doubles pairs saved in the league).
  */
@@ -367,9 +382,9 @@ export const umpirePlaysIn = async (sides, umpireMobile, extra = []) => {
 
 /** The same for any list of entrants (a heat). */
 export const playsIn = async (entrants, umpireMobile) => {
-    const mine = digits(umpireMobile);
+    const mine = cleanMobileDigits(umpireMobile);
     if (!mine) return false;
-    if (JSON.stringify(entrants).includes(mine)) return true;
+    if (holdsMobile(entrants, mine)) return true;
     const ids = [...idsIn(entrants)];
     const uuids = ids.filter((id) => UUID.test(id));
     const codes = ids.filter((id) => CODE.test(id));
@@ -378,16 +393,16 @@ export const playsIn = async (entrants, umpireMobile) => {
         codes.length ? read(supabaseAdmin.from("users").select("id, mobile").in("player_id", codes)) : [],
         uuids.length ? read(supabaseAdmin.from("player_teams").select("id, captain_id, captain_mobile, members").in("id", uuids)) : [],
     ]);
-    if ([...(users || []), ...(byCode || [])].some((u) => digits(u.mobile) === mine)) return true;
+    if ([...(users || []), ...(byCode || [])].some((u) => cleanMobileDigits(u.mobile) === mine)) return true;
     for (const team of teams || []) {
-        if (digits(team.captain_mobile) === mine) return true;
+        if (cleanMobileDigits(team.captain_mobile) === mine) return true;
         let members = team.members;
         if (typeof members === "string") { try { members = JSON.parse(members); } catch { members = []; } }
-        if ((Array.isArray(members) ? members : []).some((m) => digits(m?.mobile) === mine)) return true;
+        if ((Array.isArray(members) ? members : []).some((m) => cleanMobileDigits(m?.mobile) === mine)) return true;
         const memberIds = [...idsIn({ members, captain_id: team.captain_id })].filter((id) => UUID.test(id));
         if (memberIds.length) {
             const people = await read(supabaseAdmin.from("users").select("mobile").in("id", memberIds));
-            if ((people || []).some((u) => digits(u.mobile) === mine)) return true;
+            if ((people || []).some((u) => cleanMobileDigits(u.mobile) === mine)) return true;
         }
     }
     return false;
@@ -453,3 +468,73 @@ export const logScore = async ({ row, action, by, before = null, after = null, r
 };
 
 export const resultOf = (row) => (row ? { status: row.status, winner: row.winner ?? null, score: row.score ?? null } : null);
+
+// ─── Redoing a draw keeps the umpires and courts ─────────────────────────────
+
+/**
+ * "Start Rounds" clears a bracket's match rows before the draw is rebuilt. Before it does,
+ * remember which umpire and court each match had, by round and position, so
+ * restoreAssignments can give them back when the matches are generated again.
+ * Never fails the caller: without this the draw simply starts with no umpires, as before.
+ */
+export const saveAssignments = async (bracketId, eventId) => {
+    try {
+        const { data, error } = await supabaseAdmin.from("matches")
+            .select("round_name, match_index, umpire_id, court").eq("bracket_id", bracketId);
+        if (error) return;
+        const assignments = (data || []).filter((r) => r.umpire_id || r.court)
+            .map((r) => ({ round: r.round_name, index: r.match_index, umpireId: r.umpire_id || null, court: r.court || null }));
+        if (!assignments.length) return;
+        await supabaseAdmin.from("match_score_log").insert({
+            match_id: bracketId, event_id: String(eventId), action: "redraw_assignments", by_role: "system",
+            after: { assignments },
+        });
+    } catch (err) {
+        console.error("UMPIRE SAVE ASSIGNMENTS ERROR:", err?.message || err);
+    }
+};
+
+/**
+ * Gives the remembered umpire and court back to freshly generated match rows
+ * (`rows`: id, round_name, match_index, status, umpire_id, court). Only an umpire still on
+ * the event's list and still active is restored, and only to a match with no umpire yet that
+ * is not finished. Used once: the memory is cleared afterwards. Never fails the caller.
+ */
+export const restoreAssignments = async (bracketId, eventId, rows) => {
+    try {
+        const { data: saved } = await supabaseAdmin.from("match_score_log").select("id, after")
+            .eq("match_id", bracketId).eq("action", "redraw_assignments").order("created_at", { ascending: false }).limit(1);
+        const memory = saved?.[0];
+        const assignments = memory?.after?.assignments;
+        if (!Array.isArray(assignments) || !assignments.length) return;
+
+        const { data: panel } = await supabaseAdmin.from("event_umpires").select("umpire_id").eq("event_id", eventId);
+        const onPanel = new Set((panel || []).map((p) => String(p.umpire_id)));
+        const ids = [...onPanel];
+        const { data: umpires } = ids.length ? await supabaseAdmin.from("umpires").select("id, active").in("id", ids) : { data: [] };
+        const usable = new Set((umpires || []).filter((u) => u.active).map((u) => String(u.id)));
+
+        const wanted = new Map(assignments.map((a) => [`${a.round}|${a.index}`, a]));
+        let restored = 0;
+        for (const row of rows || []) {
+            const a = wanted.get(`${row.round_name}|${row.match_index}`);
+            if (!a || row.status === "COMPLETED" || row.status === "BYE" || row.umpire_id) continue;
+            const updates = {};
+            if (a.umpireId && usable.has(String(a.umpireId))) updates.umpire_id = a.umpireId;
+            if (a.court && !row.court) updates.court = a.court;
+            if (!Object.keys(updates).length) continue;
+            const { error } = await supabaseAdmin.from("matches").update(updates).eq("id", row.id);
+            if (!error) {
+                restored++;
+                wanted.delete(`${row.round_name}|${row.match_index}`);
+            }
+        }
+        // Keep what was not used yet (later rounds are generated later); drop the memory when nothing is left.
+        if (wanted.size === 0 || restored > 0) {
+            if (wanted.size === 0) await supabaseAdmin.from("match_score_log").delete().eq("id", memory.id);
+            else await supabaseAdmin.from("match_score_log").update({ after: { assignments: [...wanted.values()] } }).eq("id", memory.id);
+        }
+    } catch (err) {
+        console.error("UMPIRE RESTORE ASSIGNMENTS ERROR:", err?.message || err);
+    }
+};

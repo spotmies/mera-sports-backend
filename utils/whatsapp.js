@@ -186,17 +186,37 @@ export const sendOtpWhatsApp = (mobile, otp) =>
     ]);
 
 /**
- * Send the welcome + login credentials message (mirrors sendRegistrationSuccessEmail)
+ * Send the welcome message, then the password in a second message.
+ *
+ * `welcome_credentials` carries only the name and the Player ID (2 variables).
+ * It has no slot for the password, so the password follows as its own message
+ * through the broadcast template. The password message is sent only when the
+ * welcome was accepted, and after a short pause so the two arrive in order.
+ * Returns whether the welcome was accepted (the password message is best effort).
  * @param {string} mobile
  * @param {object} details - { name, playerId, password }
  */
-export const sendWelcomeWhatsApp = (mobile, { name, playerId, password }) =>
-    sendWhatsAppTemplate(mobile, TEMPLATES.welcome, [
+export const sendWelcomeWhatsApp = async (mobile, { name, playerId, password }) => {
+    const welcomeSent = await sendWhatsAppTemplate(mobile, TEMPLATES.welcome, [
         {
             type: 'body',
-            parameters: [textParam(name), textParam(playerId), textParam(password)],
+            parameters: [textParam(name), textParam(playerId)],
         },
     ]);
+    if (!welcomeSent) return false;
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const second = await sendBroadcastWhatsApp(
+        mobile,
+        {
+            title: 'Your login password',
+            message: `Password for Player ID ${playerId}: ${password}. Please change it after you log in at sportsparamount.com.`,
+        },
+        name || 'Player'
+    );
+    if (!second.ok) console.error(`WhatsApp password message failed for ${playerId}: ${second.error}`);
+    return true;
+};
 
 // Same category formatting as the registration email
 const formatCategories = (category) => {

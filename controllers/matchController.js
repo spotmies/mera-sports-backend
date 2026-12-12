@@ -5,6 +5,7 @@ import { cacheGet, cacheSet } from "../config/redisClient.js";
 import { validateBracketIntegrity } from "../middleware/bracketValidation.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { orderRoundRobinPairs } from "../utils/roundRobinOrder.js";
+import { restoreAssignments } from "../utils/umpireScoring.js";
 import {
     MATCHES_CACHE_TTL,
     invalidateMatchesCache,
@@ -319,6 +320,8 @@ export const generateMatchesFromBracket = async (req, res) => {
             if (error) throw error;
 
             createdCount = data?.length || 0;
+            // After a redraw, the matches get their umpire and court back.
+            await restoreAssignments(bracketData.id, bracketData.event_id ?? eventId, data);
         }
 
         // If setsPerMatch is provided, update the round's setsConfig in bracket_data

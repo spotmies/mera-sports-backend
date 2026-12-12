@@ -18,7 +18,7 @@ import { getManageableEventIds } from "../middleware/eventAccess.js";
 import { invalidateUmpireAuthCache, signUmpireToken } from "../middleware/umpireAuth.js";
 import { umpireMatchCounts, unassignUnfinished } from "./umpireScoringController.js";
 import { mobileOtpSessionMatches, sendMobileOtp, verifyMobileOtp } from "../services/otpService.js";
-import { clearAttempts, takeAttempt } from "../utils/attemptLimit.js";
+import { attemptWait, clearAttempts, takeAttempt, waitText } from "../utils/attemptLimit.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { INDIAN_MOBILE_MESSAGE, normalizeIndianMobile } from "../utils/phone.js";
 
@@ -206,12 +206,14 @@ export const updateUmpire = handle("UPDATE", async (req, res) => {
     if (Object.keys(updates).length === 0) return refuse(res, 400, "Nothing to change.");
     updates.updated_at = new Date().toISOString();
 
+    // A turned-off umpire's unfinished matches go back to "no umpire" (results stay theirs).
+    // Done first: if this fails, nothing is left half done, the umpire is still on.
+    const freed = updates.active === false ? await unassignUnfinished({ umpireId }) : 0;
+
     const { data, error: updateError } = await supabaseAdmin.from("umpires").update(updates).eq("id", umpireId).select(UMPIRE_FIELDS).maybeSingle();
     if (isUniqueViolation(updateError)) return refuse(res, 409, "Another umpire already uses this mobile number or email.", "UMPIRE_EXISTS");
     if (updateError) throw updateError;
     await invalidateUmpireAuthCache(umpireId);
-    // A turned-off umpire's unfinished matches go back to "no umpire" (results stay theirs).
-    const freed = updates.active === false ? await unassignUnfinished({ umpireId }) : 0;
 
     const names = await adminNames([data.created_by]);
     res.json({ success: true, umpire: toAdminUmpire(data, { names, viewer: req.user }), freedMatches: freed });
@@ -312,7 +314,7 @@ export const umpirePasswordLogin = handle("LOGIN", async (req, res) => {
     const key = isEmail ? cleanEmail(login) : normalizeIndianMobile(login);
     if (!key) return refuse(res, 400, INDIAN_MOBILE_MESSAGE);
     if (!(await takeAttempt(`umpire-login:${key}`, LOGIN_MAX_TRIES, OTP_WINDOW_SECONDS))) {
-        return refuse(res, 429, "Too many attempts. Please try again in 10 minutes.");
+        return refuse(res, 429, `Too many password attempts. Try again in ${waitText(await attemptWait(`umpire-login:${key}`))}, or sign in with a WhatsApp OTP instead.`);
     }
 
     const umpire = isEmail
@@ -335,7 +337,7 @@ export const umpireSendOtp = handle("OTP SEND", async (req, res) => {
     const mobile = normalizeIndianMobile(req.body?.mobile);
     if (!mobile) return refuse(res, 400, INDIAN_MOBILE_MESSAGE);
     if (!(await takeAttempt(`umpire-otp-send:${mobile}`, OTP_MAX_SENDS, OTP_WINDOW_SECONDS))) {
-        return refuse(res, 429, "Too many OTP requests for this number. Please try again in 10 minutes.");
+        return refuse(res, 429, `Too many OTP requests for this number. Try again in ${waitText(await attemptWait(`umpire-otp-send:${mobile}`))}, or sign in with your password if you have one.`);
     }
     const umpire = await umpireOnMobile(mobile);
     if (!umpire) return refuse(res, 404, NOT_AN_UMPIRE, "NOT_AN_UMPIRE");
@@ -358,7 +360,7 @@ export const umpireVerifyOtp = handle("OTP VERIFY", async (req, res) => {
         return refuse(res, 400, "This OTP was not sent to that mobile number. Please request a new OTP.");
     }
     if (!(await takeAttempt(`umpire-otp-try:${mobile}`, OTP_MAX_TRIES, OTP_WINDOW_SECONDS))) {
-        return refuse(res, 429, "Too many wrong attempts. Please try again in 10 minutes.");
+        return refuse(res, 429, `Too many wrong OTP attempts. Try again in ${waitText(await attemptWait(`umpire-otp-try:${mobile}`))}, or sign in with your password if you have one.`);
     }
     if (!(await verifyMobileOtp(sessionId, String(otp)))) return refuse(res, 400, "Wrong or expired OTP.");
     await clearAttempts(`umpire-otp-try:${mobile}`);

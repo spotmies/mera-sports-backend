@@ -269,6 +269,18 @@ const afterResult = async (ctx) => {
     if (ctx.kind === "tie") await advanceTie(ctx);
 };
 
+/**
+ * Moving the winner on is secondary: the result is already saved. If it fails the
+ * umpire's submit still succeeds and the admin screen can move the winner on.
+ */
+const moveOn = async (ctx) => {
+    try {
+        await afterResult(ctx);
+    } catch (err) {
+        console.error("UMPIRE MOVE-ON ERROR:", err?.message || err);
+    }
+};
+
 const umpireBy = (req) => ({ role: "umpire", id: req.umpire.id, name: req.umpire.name });
 
 // ─── Umpire endpoints ────────────────────────────────────────────────────────
@@ -341,12 +353,14 @@ export const umpireSubmit = handle("SUBMIT", async (req, res) => {
     const done = await saveResult(ctx, scoring, finished);
     if (!done.ok) return refuse(res, done.status >= 500 ? 500 : 400, done.message || "The result could not be saved. Please try again.", "NOT_SAVED");
 
-    await afterResult(ctx);
+    // The result is in. Record it as the umpire's first, so a failure while moving the winner on
+    // can never leave a finished match without its submitted mark and history entry.
     const [row] = await read(
         supabaseAdmin.from("matches").update({ umpire_submitted_at: now(), umpire_draft: null, umpire_draft_at: null })
             .eq("id", ctx.row.id).select("*")
     );
     await logScore({ row, action: "umpire_submit", by: umpireBy(req), before, after: resultOf(row) });
+    await moveOn(ctx);
     await invalidateMatchesCache(row.event_id);
     res.json({ success: true, match: viewOf({ ...ctx, row }) });
 });
@@ -375,13 +389,14 @@ export const umpireOutcome = handle("OUTCOME", async (req, res) => {
         },
     });
     if (done.status !== 200 || !done.body?.success) return refuse(res, done.status >= 500 ? 500 : 400, done.body?.message || "The result could not be saved.");
-    await afterResult(ctx);
 
     const [row] = await read(
         supabaseAdmin.from("matches").update({ umpire_submitted_at: now(), umpire_draft: null, umpire_draft_at: null })
             .eq("id", ctx.row.id).select("*")
     );
     await logScore({ row, action: "umpire_outcome", by: umpireBy(req), before, after: resultOf(row), reason: note ? String(note).slice(0, MAX_REASON) : null });
+    await moveOn(ctx);
+    await invalidateMatchesCache(row.event_id);
     res.json({ success: true, match: viewOf({ ...ctx, row }) });
 });
 

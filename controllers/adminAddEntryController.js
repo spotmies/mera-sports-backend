@@ -17,11 +17,11 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { afterEntriesRecorded } from "../utils/entriesRecorded.js";
 import { resolveEventByIdentifier } from "../utils/eventResolver.js";
-import { evaluateSelections, isClosed, normalizeSelections, playerName } from "../utils/instituteEntries.js";
+import { categoryOptions, evaluateSelections, isClosed, normalizeSelections, playerName } from "../utils/instituteEntries.js";
 import { categoryHasCompetitionData } from "../utils/registrationReplace.js";
 import {
     badRequest, badRequestBody, categoryLabel, countCategoryEntries, DEFAULT_CATEGORY_FEE,
-    findEventCategory, isTeamMatchType, loadActiveEventEntries, normalizeEventCategories, teamSizeRule,
+    findEventCategory, INACTIVE_STATUS_FILTER, isTeamMatchType, loadActiveEventEntries, normalizeEventCategories, teamSizeRule,
 } from "../utils/registrationRules.js";
 import { saveTeam } from "./instituteEntryController.js";
 import {
@@ -30,6 +30,9 @@ import {
 
 const MODES = { cash: "Cash", upi: "UPI", bank: "Bank transfer", free: "Free" };
 const PLAYER_FIELDS = "id, player_id, first_name, last_name, gender, dob, age, apartment, institute_name, mobile, email, role";
+// A pasted list: up to 100 entries of a few players each.
+const MAX_CODES = 500;
+const PLAYERS_PER_PAGE = 25;
 
 const handle = (what, fn) => async (req, res) => {
     try {
@@ -57,9 +60,12 @@ export const getAddEntryOptions = handle("ADD ENTRY OPTIONS", async (req, res) =
     const active = await loadActiveEventEntries(event);
     res.json({
         success: true,
+        event: { id: event.id, name: event.name },
         categories: normalized.map((c) => ({
             id: String(c.id),
             label: categoryLabel(c),
+            matchType: c.matchType,
+            sportName: c.sportName || "",
             fee: c.entryFee ?? baseFee,
             isTeam: isTeamMatchType(c.matchType),
             ...(isTeamMatchType(c.matchType) ? teamSizeRule(c) : { min: 1, max: 1 }),
@@ -67,6 +73,135 @@ export const getAddEntryOptions = handle("ADD ENTRY OPTIONS", async (req, res) =
             openings: c.openings || null,
             closed: isClosed(event, c),
         })),
+    });
+});
+
+/**
+ * POST /api/admin/add-entries/players { eventId, categoryId, search?, eligibleOnly?, page? }
+ * Every player judged against the category, the eligible ones first.
+ */
+export const listPlayerOptions = handle("ADD ENTRY PLAYERS", async (req, res) => {
+    const { event, cat } = await loadEventAndCategory(req.body?.eventId, req.body?.categoryId);
+    if (!cat) throw badRequest("Choose a category.", "CATEGORY_NOT_FOUND");
+    const search = String(req.body?.search || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+    const roster = new Map();
+    for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabaseAdmin.from("users").select(PLAYER_FIELDS)
+            .eq("role", "player").order("id", { ascending: true }).range(from, from + 999);
+        if (error) throw error;
+        (data || []).forEach((u) => {
+            const text = `${playerName(u)} ${u.player_id || ""} ${u.mobile || ""}`.toLowerCase();
+            if (!search || text.includes(search)) roster.set(String(u.id), u);
+        });
+        if (!data || data.length < 1000) break;
+    }
+
+    const { players } = await categoryOptions({ roster, event, categoryId: cat.id });
+    const eligible = players.filter((p) => p.eligible);
+    const shown = req.body?.eligibleOnly === true ? eligible : players;
+    const pages = Math.max(Math.ceil(shown.length / PLAYERS_PER_PAGE), 1);
+    const page = Math.min(Math.max(parseInt(req.body?.page, 10) || 1, 1), pages);
+
+    res.json({
+        success: true,
+        page,
+        pages,
+        total: players.length,
+        eligibleTotal: eligible.length,
+        players: shown.slice((page - 1) * PLAYERS_PER_PAGE, page * PLAYERS_PER_PAGE).map((p) => {
+            const user = roster.get(String(p.id));
+            return {
+                id: p.id, first_name: user.first_name, last_name: user.last_name, player_id: user.player_id,
+                mobile: user.mobile, gender: p.gender, dob: p.dob,
+                reason: p.reason, captainReason: p.captainReason,
+            };
+        }),
+    });
+});
+
+/**
+ * POST /api/admin/add-entries/lookup { codes: ["9876543210", "P1234"] }
+ * A pasted list: each value is a mobile number or a Player ID, matched exactly.
+ * A shared mobile returns every player on it, for the admin to choose.
+ */
+export const lookupPlayers = handle("ADD ENTRY LOOKUP", async (req, res) => {
+    const codes = (Array.isArray(req.body?.codes) ? req.body.codes : []).map((c) => String(c ?? "").trim()).slice(0, MAX_CODES);
+
+    const find = async (code) => {
+        let query = supabaseAdmin.from("users").select(PLAYER_FIELDS).eq("role", "player");
+        if (/^\+?[\d\s-]+$/.test(code)) {
+            const digits = code.replace(/\D/g, "");
+            if (digits.length < 10) return [];
+            query = query.ilike("mobile", `%${digits.slice(-10)}`);
+        } else {
+            const playerCode = code.replace(/[^A-Za-z0-9-]/g, "");
+            if (!playerCode) return [];
+            query = query.ilike("player_id", playerCode);
+        }
+        const { data, error } = await query.limit(10);
+        if (error) throw error;
+        return data || [];
+    };
+
+    const results = [];
+    for (let i = 0; i < codes.length; i += 10) {
+        const part = codes.slice(i, i + 10);
+        const found = await Promise.all(part.map(find));
+        part.forEach((code, x) => results.push({ code, players: found[x] }));
+    }
+    res.json({ success: true, results });
+});
+
+/** GET /api/admin/add-entries/entries?eventId=&categoryId= — who is already in it. */
+export const listCategoryEntries = handle("ADD ENTRY LIST", async (req, res) => {
+    const { event, cat } = await loadEventAndCategory(req.query.eventId, req.query.categoryId);
+    if (!cat) throw badRequest("Choose a category.", "CATEGORY_NOT_FOUND");
+    const { data: regs, error } = await supabaseAdmin
+        .from("event_registrations")
+        .select("id, registration_no, player_id, team_id, categories, status, amount_paid, transaction_id, created_at")
+        .eq("event_id", event.id)
+        .not("status", "in", INACTIVE_STATUS_FILTER)
+        .order("created_at", { ascending: false });
+    if (error) throw error;
+    const rows = (regs || []).filter((r) => {
+        const entries = (Array.isArray(r.categories) ? r.categories : [r.categories]).filter(Boolean);
+        return countCategoryEntries(entries.map((entry) => ({ entry })), cat) > 0;
+    });
+
+    const byId = async (table, columns, ids) => {
+        const unique = [...new Set(ids.filter(Boolean))];
+        const map = new Map();
+        for (let i = 0; i < unique.length; i += 150) {
+            const { data, error: readError } = await supabaseAdmin.from(table).select(columns).in("id", unique.slice(i, i + 150));
+            if (readError) throw readError;
+            (data || []).forEach((row) => map.set(String(row.id), row));
+        }
+        return map;
+    };
+    const users = await byId("users", "id, player_id, first_name, last_name, mobile", rows.map((r) => r.player_id));
+    const teams = await byId("player_teams", "id, team_name, members", rows.map((r) => r.team_id));
+    const txs = await byId("transactions", "id, order_id", rows.map((r) => r.transaction_id));
+
+    res.json({
+        success: true,
+        entries: rows.map((r) => {
+            const user = users.get(String(r.player_id));
+            const team = teams.get(String(r.team_id));
+            const members = Array.isArray(team?.members) ? team.members : [];
+            const added = /^ADMIN_([A-Z]+)_/.exec(txs.get(String(r.transaction_id))?.order_id || "");
+            return {
+                id: r.id,
+                registrationNo: r.registration_no,
+                players: [playerName(user), ...members.map((m) => m?.name).filter(Boolean)],
+                playerCode: user?.player_id || "",
+                teamName: team?.team_name || "",
+                status: r.status,
+                amount: Number(r.amount_paid) || 0,
+                addedByAdmin: added ? MODES[added[1].toLowerCase()] || added[1] : null,
+                createdAt: r.created_at,
+            };
+        }),
     });
 });
 

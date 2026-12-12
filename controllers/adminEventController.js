@@ -739,13 +739,14 @@ const storeNewsAttachment = async (imageUrl, fileName) => {
 
 export const createEventNews = async (req, res) => {
     try {
-        const { eventId, title, content, imageUrl, fileName, isHighlight } = req.body;
+        const { eventId, title, content, imageUrl, fileName, isHighlight, section } = req.body;
 
         const attachment = await storeNewsAttachment(imageUrl, fileName);
         if (attachment.error) return res.status(400).json({ success: false, message: attachment.error });
 
+        // `section` is sent only for Schedule posts, so ordinary news never touches the column.
         const { data, error } = await supabaseAdmin.from("event_news")
-            .insert({ event_id: eventId, title, content, image_url: attachment.url, is_highlight: isHighlight })
+            .insert({ event_id: eventId, title, content, image_url: attachment.url, is_highlight: isHighlight, ...(section === "schedule" ? { section: "schedule" } : {}) })
             .select().maybeSingle();
         if (error) throw error;
         await cacheDel("event:detail:*"); // player event page embeds news

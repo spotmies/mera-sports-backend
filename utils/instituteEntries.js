@@ -246,6 +246,13 @@ export const categoryOptions = async ({ roster, event, categoryId, chosen = [] }
     const ageYear = eventAgeYear(event);
 
     const players = [];
+    // The community rule reads the database, so it is asked once per affiliation.
+    const verdicts = new Map();
+    const refusalOf = async (user) => {
+        const key = JSON.stringify([user.apartment || "", user.institute_name || ""]);
+        if (!verdicts.has(key)) verdicts.set(key, Boolean(await communityRefusal(event, user)));
+        return verdicts.get(key) ? communityMessage(event, user) : null;
+    };
     for (const user of roster.values()) {
         let reason = null;
         try {
@@ -258,7 +265,7 @@ export const categoryOptions = async ({ roster, event, categoryId, chosen = [] }
         const held = oneOnly?.get(holderKey(user.id, cat.sportKey));
         if (!reason && held) reason = `Already in "${held}" (one category per player)`;
         // Only the player who holds the entry (the captain) must be on a restricted event's list.
-        const community = reason ? null : await communityRefusal(event, user);
+        const community = reason ? null : await refusalOf(user);
         if (!isTeam && community) reason = community;
         players.push({
             ...brief(user),

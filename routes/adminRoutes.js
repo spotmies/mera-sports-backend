@@ -58,7 +58,7 @@ import {
     getSettings, updateSettings
 } from "../controllers/settingsController.js";
 import { getRegistrationChanges, replaceRegistrationPlayer } from "../controllers/registrationChangeController.js";
-import { addEntries, getAddEntryOptions, previewEntries } from "../controllers/adminAddEntryController.js";
+import { addEntries, getAddEntryOptions, listCategoryEntries, listPlayerOptions, lookupPlayers, previewEntries } from "../controllers/adminAddEntryController.js";
 import { adminCancelEntry, approveRequest, listEventRequests, rejectRequest } from "../controllers/registrationRequestController.js";
 import { fromBody, fromQuery, fromRow, requireEventAccess } from "../middleware/eventAccess.js";
 import { requirePermission, requireSuperAdmin, verifyAdmin } from "../middleware/rbacMiddleware.js";
@@ -149,6 +149,9 @@ router.post("/transactions/bulk-update", verifyAdmin, bulkUpdateTransactions);
 /* ================= ADD PLAYERS (superadmin only) ================= */
 router.get("/add-entries/options", superOnly, getAddEntryOptions);
 router.post("/add-entries/preview", superOnly, previewEntries);
+router.post("/add-entries/players", superOnly, listPlayerOptions);
+router.post("/add-entries/lookup", superOnly, lookupPlayers);
+router.get("/add-entries/entries", superOnly, listCategoryEntries);
 router.post("/add-entries", superOnly, addEntries);
 
 /* ================= REGISTRATION CHANGES ================= */

@@ -37,3 +37,22 @@ export const clearAttempts = async (key) => {
         try { await redis.del(name); } catch { /* expires by itself */ }
     }
 };
+
+/** Seconds until this counter resets (0 when it is not running), to tell people how long to wait. */
+export const attemptWait = async (key) => {
+    const name = `limit:${key}`;
+    if (isRedisReady()) {
+        try {
+            const ttl = await redis.ttl(name);
+            if (ttl > 0) return ttl;
+        } catch { /* fall back to this process's count */ }
+    }
+    const entry = memory.get(name);
+    return entry ? Math.max(0, Math.ceil((entry.until - Date.now()) / 1000)) : 0;
+};
+
+/** "about 6 minutes" / "less than a minute", for a message. */
+export const waitText = (seconds) => {
+    const minutes = Math.ceil(Math.max(0, seconds) / 60);
+    return minutes <= 1 ? "a minute" : `${minutes} minutes`;
+};

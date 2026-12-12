@@ -66,7 +66,7 @@ const dayOrNull = (value) => (/^\d{4}-\d{2}-\d{2}$/.test(String(value || "").sli
 const EVENT_EDITABLE_FIELDS = [
     "name", "sport", "location", "venue", "start_date", "end_date", "start_time",
     "banner_image", "document_file", "document_url", "document_description", "is_document_required",
-    "rules_and_regulations", "sponsors", "categories", "pincode", "state", "city",
+    "rules_and_regulations", "rules_pdf_file", "sponsors", "categories", "pincode", "state", "city",
     "google_map_link", "show_slots", "event_format_type",
     // allowed_community_names is input-only: new group names the admin typed,
     // turned into apartments ids below and never written to events.
@@ -493,6 +493,10 @@ export const createEvent = async (req, res) => {
         }
 
         const pickedFields = pickEventFields(rest, { superadmin: isSuperAdmin, includePayment: true });
+        const rules_pdf_url = (pickedFields.rules_pdf_file && String(pickedFields.rules_pdf_file).startsWith('data:'))
+            ? await uploadBase64(pickedFields.rules_pdf_file, 'event-documents', 'rules')
+            : null;
+        delete pickedFields.rules_pdf_file;
         if (Object.prototype.hasOwnProperty.call(pickedFields, "registration_message")) {
             pickedFields.registration_message = normalizeRestrictionMessage(pickedFields.registration_message);
         }
@@ -517,7 +521,7 @@ export const createEvent = async (req, res) => {
 
         const { data, error } = await supabaseAdmin.from('events').insert({
             name, sport, start_date, created_by,
-            banner_url, document_url: uploadedDocUrl, payment_qr_image, payment_gateway,
+            banner_url, document_url: uploadedDocUrl, ...(rules_pdf_url ? { rules_pdf_url } : {}), payment_qr_image, payment_gateway,
             sponsors: processedSponsors,
             status: 'upcoming',
             assigned_to: primaryAssignedAdminId,
@@ -845,6 +849,15 @@ export const updateEvent = async (req, res) => {
         }
         if (updates.payment_qr_image?.startsWith('data:')) {
             updates.payment_qr_image = await uploadBase64(updates.payment_qr_image, 'event-assets', 'payment-qrs');
+        }
+        // Rules PDF: a new file uploads, null removes it, absent leaves it alone.
+        if (updates.rules_pdf_file !== undefined) {
+            if (updates.rules_pdf_file && String(updates.rules_pdf_file).startsWith('data:')) {
+                updates.rules_pdf_url = await uploadBase64(updates.rules_pdf_file, 'event-documents', 'rules');
+            } else if (updates.rules_pdf_file === null) {
+                updates.rules_pdf_url = null;
+            }
+            delete updates.rules_pdf_file;
         }
         // Handle document_file upload (only if provided and is base64)
         if (updates.document_file !== undefined) {

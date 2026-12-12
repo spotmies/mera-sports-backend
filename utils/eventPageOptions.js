@@ -8,6 +8,8 @@
 //   amenities       { enabled, items: [...], other }
 //   prizeMoney      { enabled, text }
 //   organiser       { enabled, name, contact, logo }
+//   schedule        { enabled }  — turns on the player-side Schedule section; its posts
+//                   (text, image or PDF) are event_news rows with section = 'schedule'
 
 export const ADDRESS_FIELDS = ["flat", "address", "community", "corporate", "institution"];
 export const AMENITIES = ["washroom", "meals", "drinking_water", "parking", "first_aid", "changing_room"];
@@ -60,6 +62,8 @@ export const normalizePageOptions = (input) => {
         if (!body) return { error: "Prize money is on: type the prize details, or switch it off" };
         value.prizeMoney = { enabled: true, text: body };
     }
+
+    if (input.schedule?.enabled === true) value.schedule = { enabled: true };
 
     if (input.organiser?.enabled === true) {
         const name = text(input.organiser.name, LIMITS.organiserName);

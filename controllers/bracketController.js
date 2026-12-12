@@ -10,6 +10,7 @@ import { fetchCategoryBracketRows, isUuid, resolveMatchCategoryKey } from "../ut
 import { filterRegistrationsForCategory } from "../utils/categoryMatching.js";
 import { getManageableEventIds } from "../middleware/eventAccess.js";
 import { canonicalSlot, loadEntrantAliases } from "../utils/bracketEntrants.js";
+import { saveAssignments } from "../utils/umpireScoring.js";
 import { INACTIVE_STATUS_FILTER } from "../utils/registrationRules.js";
 
 // Backward-compat: legacy schema has round_name NOT NULL. Our v2 is per-category,
@@ -1132,6 +1133,9 @@ export const createFullBracketStructure = async (req, res) => {
                 }
             }
         }
+
+        // Remember each match's umpire and court: the rows are about to be cleared and rebuilt.
+        await saveAssignments(bracket.id, bracket.event_id ?? eventId);
 
         // FIRST: Delete all existing matches for this bracket BEFORE updating bracket_data
         // This prevents constraint violations when inserting new matches
