@@ -868,8 +868,12 @@ export const generateLeagueMatches = async (req, res) => {
             });
         } else {
             // Normal League mode: auto-generate round-robin pairs
+            // Entries the admin took out of their group stay saved without a group.
+            // Once groups exist they must not be defaulted into group A and get matches.
+            const hasGroupedParticipants = participants.some((p) => p.group || p.group_id || p.groupLabel);
             const groupsMap = new Map();
             participants.forEach((p) => {
+                if (hasGroupedParticipants && !(p.group || p.group_id || p.groupLabel)) return;
                 const rawGroup = p.group || p.group_id || p.groupLabel || null;
                 const groupKey = rawGroup ? String(rawGroup).trim().toUpperCase() : "A";
                 if (!groupsMap.has(groupKey)) groupsMap.set(groupKey, []);

@@ -132,7 +132,8 @@ const getAssignedEventsDashboardStats = async (req, res) => {
 
         // Players registered in the assigned events (each counted once).
         const playersInMyEvents = (options) => noEvents
-            ? Promise.resolve({ count: 0, data: [] })
+            // No assigned events: an empty result that still accepts .eq/.order/.limit
+            ? (() => { const empty = Promise.resolve({ count: 0, data: [] }); empty.eq = empty.order = empty.limit = () => empty; return empty; })()
             : supabaseAdmin
                 .from("users")
                 .select("*, event_registrations!inner(event_id)", options)
