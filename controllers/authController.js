@@ -17,6 +17,7 @@ import {
 } from "../services/otpService.js";
 import { sendRegistrationSuccessEmail } from "../utils/mailer.js";
 import { normalizeWhatsAppNumber, sendWelcomeWhatsApp } from "../utils/whatsapp.js";
+import { bareMobileOf, withMobileLock } from "../utils/mobileLock.js";
 import { getNextPlayerId } from "../utils/playerIdHelper.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
 import { cleanFlatBuildingWing, cleanTshirtSize, normalizeGender } from "../utils/playerProfileFields.js";
@@ -585,12 +586,6 @@ export const checkUserConflict = async (req, res) => {
 
 /* ================= SHARED NUMBER = FAMILY ================= */
 
-// Registration stores mobile as a bare 10-digit string.
-const bareMobileOf = (value) => {
-    const normalized = normalizeWhatsAppNumber(value);
-    return normalized ? normalized.slice(2) : String(value || "").trim();
-};
-
 // The token verifyMobileRegistrationOtp issues, for this exact number.
 const hasVerifiedMobile = (token, mobile) => {
     if (!token) return false;
@@ -617,22 +612,6 @@ const hasVerifiedEmail = (token, email) => {
 const oldestFirst = (a, b) =>
     (resolveAge(b) ?? -1) - (resolveAge(a) ?? -1)
     || new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
-
-// Family joins on one number run one after another (per server process).
-// PostgREST gives no transaction across these writes, so this is what stops
-// two simultaneous signups on a number from interleaving their merges.
-const mobileJoinQueue = new Map();
-const withMobileLock = async (mobile, fn) => {
-    const key = bareMobileOf(mobile);
-    const previous = mobileJoinQueue.get(key) || Promise.resolve();
-    const run = previous.catch(() => {}).then(fn);
-    mobileJoinQueue.set(key, run);
-    try {
-        return await run;
-    } finally {
-        if (mobileJoinQueue.get(key) === run) mobileJoinQueue.delete(key);
-    }
-};
 
 /**
  * Link a newly registered account into the family of the number it shares.

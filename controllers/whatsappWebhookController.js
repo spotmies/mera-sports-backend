@@ -1,4 +1,5 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
+import axios from "axios";
 import { refreshBroadcastCounts } from "../services/broadcastService.js";
 
 /**
@@ -64,8 +65,34 @@ export const handleWhatsAppWebhook = (req, res) => {
     });
 };
 
+/**
+ * Meta lets an app register ONE callback URL, but PROD and QA share one app and
+ * one number. The URL points at PROD, so callbacks for messages sent by QA
+ * arrive there and match nothing. When WHATSAPP_WEBHOOK_FORWARD_URL is set
+ * (PROD only), those unmatched statuses are passed on to that URL (QA's
+ * /api/whatsapp/webhook) in Meta's own payload shape. Leave it unset on QA so
+ * the two servers can never forward to each other in a loop.
+ */
+const forwardStatuses = async (statuses) => {
+    const url = process.env.WHATSAPP_WEBHOOK_FORWARD_URL;
+    if (!url || !statuses.length) return;
+    try {
+        await axios.post(
+            url,
+            {
+                object: "whatsapp_business_account",
+                entry: [{ changes: [{ field: "messages", value: { messaging_product: "whatsapp", statuses } }] }],
+            },
+            { timeout: 5000 }
+        );
+    } catch (err) {
+        console.warn("WhatsApp webhook: forwarding to", url, "failed:", err.message);
+    }
+};
+
 const processStatuses = async (statuses) => {
     const touchedBroadcasts = new Set();
+    const unmatched = [];
 
     for (const status of statuses) {
         const messageId = status.id;
@@ -80,7 +107,13 @@ const processStatuses = async (statuses) => {
 
         // Registration confirmations, OTPs and receipts go through the same
         // number, so most callbacks belong to messages this table never tracked.
-        if (error || !recipient) continue;
+        // A clean "no such message" may belong to the other environment (see
+        // forwardStatuses); a database error says nothing, so it is not forwarded.
+        if (error) continue;
+        if (!recipient) {
+            unmatched.push(status);
+            continue;
+        }
 
         if (STATUS_RANK[newStatus] <= STATUS_RANK[recipient.status]) continue;
 
@@ -106,4 +139,6 @@ const processStatuses = async (statuses) => {
     for (const broadcastId of touchedBroadcasts) {
         await refreshBroadcastCounts(broadcastId);
     }
+
+    await forwardStatuses(unmatched);
 };

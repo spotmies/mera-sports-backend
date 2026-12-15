@@ -33,8 +33,8 @@ const TEMPLATES = {
     // Admin broadcasts. Two templates for the same message because a template's
     // header type is fixed at creation — the image variant cannot be derived
     // from the text one, exactly like `registration` vs `receipt` above.
-    broadcast: process.env.WHATSAPP_TEMPLATE_BROADCAST || 'event_announcement',
-    broadcastImage: process.env.WHATSAPP_TEMPLATE_BROADCAST_IMAGE || 'event_announcement_image',
+    broadcast: process.env.WHATSAPP_TEMPLATE_BROADCAST || 'event_announce',
+    broadcastImage: process.env.WHATSAPP_TEMPLATE_BROADCAST_IMAGE || 'event_announce_image',
 };
 
 export const isWhatsAppEnabled = () => Boolean(PHONE_ID && TOKEN);
@@ -321,7 +321,7 @@ export const BROADCAST_TITLE_MAX = 60;
  */
 export const renderBroadcastPreview = ({ title, message }, recipientName = 'Player') => ({
     header: sanitizeHeaderParam(title).slice(0, BROADCAST_TITLE_MAX),
-    body: `Hi ${sanitizeParam(recipientName)},\n\n${sanitizeParam(message).slice(0, BROADCAST_MESSAGE_MAX)}\n\nOpen the Sports Paramount app for full details.`,
+    body: `Hi ${sanitizeParam(recipientName)},\n\n${sanitizeParam(message).slice(0, BROADCAST_MESSAGE_MAX)}\n\nOpen the Sports Paramount website for full details.`,
     footer: 'Sports Paramount',
 });
 
@@ -354,8 +354,9 @@ export const sendBroadcastWhatsApp = (mobile, { title, message, imageUrl } = {},
         ]);
     }
 
+    // The text template (`event_announce`) has no header, so no title is sent:
+    // passing a header parameter to a template without one is rejected by Meta.
     return sendWhatsAppTemplateDetailed(mobile, TEMPLATES.broadcast, [
-        { type: 'header', parameters: [{ type: 'text', text: sanitizeHeaderParam(title).slice(0, BROADCAST_TITLE_MAX) || '-' }] },
         { type: 'body', parameters: bodyParams },
     ]);
 };

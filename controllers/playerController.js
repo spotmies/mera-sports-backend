@@ -18,6 +18,7 @@ import { loadEntryHistory, loadRefusedRequests } from "../utils/entryHistory.js"
 import { ADDRESS_DETAILS } from "../utils/eventPlayerDetails.js";
 import { logProfileChanges } from "../utils/profileChangeLog.js";
 import { alreadyRegisteredMessage, findSamePlayer } from "../utils/samePlayer.js";
+import { withMobileLock } from "../utils/mobileLock.js";
 
 /* ================= FAMILY VIEW HELPERS ================= */
 
@@ -540,7 +541,10 @@ export const deleteAccount = async (req, res) => {
 // add a member and edit another member's details. Removing a member needs
 // that member's own password.
 
-const FAMILY_ONLY_MESSAGE = "That player is not in your family.";
+const MAX_FAMILY_MEMBERS = 4;
+const FAMILY_LIMIT_MESSAGE = "You can add a minimum of 2 and a maximum of 4 family members per mobile number. The limit of 4 has been reached.";
+
+const FAMILY_ONLY_MESSAGE ="That player is not in your family.";
 
 const GENDER_VALUES_MESSAGE = "Gender must be Male or Female";
 
@@ -577,6 +581,17 @@ export const addFamilyMember = async (req, res) => {
             .maybeSingle();
         if (!anchor) return res.status(404).json({ message: "Player not found" });
 
+        // Family members = everyone else on the number (what the Family tab lists).
+        if (familyIds.length - 1 >= MAX_FAMILY_MEMBERS) {
+            return res.status(400).json({
+                code: "FAMILY_LIMIT_REACHED",
+                message: FAMILY_LIMIT_MESSAGE,
+            });
+        }
+
+        // The check and the insert below run one request at a time per number:
+        // a double tap would otherwise pass the same-player check twice.
+        return await withMobileLock(anchor.mobile, async () => {
         // The same name on the family's number is the same player.
         const sameName = await findSamePlayer(anchor.mobile, name);
         if (sameName) {
@@ -674,6 +689,7 @@ export const addFamilyMember = async (req, res) => {
         // Every member's Family tab now lists the new member.
         await invalidateFamilyDashboards([...familyIds, newUserId]);
         res.status(201).json({ success: true, familyMember: toFamilyMember(newUser) });
+        });
     } catch (err) {
         console.error("ADD FAMILY MEMBER ERROR:", err);
         res.status(500).json({ message: err.message || "Failed to add family member" });
