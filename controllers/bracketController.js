@@ -1,6 +1,6 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { carryWalkoversForward } from "./matchOutcomeController.js";
-import { liveOutcome } from "../utils/matchOutcome.js";
+import { liveOutcome, outcomeColumns, settleWalkovers } from "../utils/matchOutcome.js";
 import { validateBracketIntegrity } from "../middleware/bracketValidation.js";
 import { createNotification } from "../services/notificationService.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
@@ -4305,5 +4305,125 @@ export const getBulkDrawSummary = async (req, res) => {
     } catch (err) {
         console.error("Bulk Draw Summary Error:", err);
         res.status(500).json({ success: false, message: "Internal server error" });
+    }
+};
+
+
+/**
+ * Clear every score and winner of a category's bracket, keep the draw.
+ * POST /api/admin/events/:id/categories/:categoryId/bracket/reset-scores
+ *
+ * Round 1 keeps its players. Players who reached a later round by winning are taken
+ * back out of it; Round 1 BYE advances are put back, exactly as seeding places them.
+ * The `matches` rows are cleared to match, so the scoreboard and the bracket agree.
+ */
+export const resetBracketScores = async (req, res) => {
+    try {
+        const { id: eventId, categoryId } = req.params;
+        const { categoryLabel } = req.body || {};
+        if (!eventId || (!categoryId && !categoryLabel)) {
+            return res.status(400).json({ success: false, message: "Event ID and Category required" });
+        }
+
+        const brackets = await fetchCategoryBracketRows(eventId, categoryId, categoryLabel, { mode: "BRACKET" });
+        if (!brackets || brackets.length === 0) return res.status(404).json({ success: false, message: "Bracket not found" });
+        const bracket = brackets[brackets.length - 1];
+
+        if (bracket.published) {
+            return res.status(400).json({ success: false, message: "Bracket is published. Unpublish it before resetting scores." });
+        }
+        const bracketData = bracket.bracket_data || {};
+        const rounds = bracketData.rounds || [];
+        if (rounds.length === 0) return res.status(400).json({ success: false, message: "No rounds to reset" });
+
+        const all = rounds.flatMap((r) => (r?.matches || []).filter(Boolean));
+        if (all.some((m) => { const o = liveOutcome(m); return o && !o.auto; })) {
+            return res.status(400).json({
+                success: false,
+                message: "Undo the walkover, retired and disqualified results before clearing scores."
+            });
+        }
+
+        const byId = new Map(all.map((m) => [String(m.id).trim(), m]));
+        const hasPlayer = (p) => !!(p && (p.id || p.player_id)) && !isFakeByePlayer(p);
+
+        // 1. Slots that were filled by a winner moving up are emptied; slots nobody fed stay as seeded.
+        rounds.forEach((round, ri) => {
+            (round?.matches || []).forEach((m, mi) => {
+                if (!m) return;
+                let targetId = m.winnerTo != null ? String(m.winnerTo).trim() : null;
+                let slot = m.winnerToSlot || null;
+                if ((!targetId || !slot) && ri < rounds.length - 1) {
+                    const next = rounds[ri + 1]?.matches?.[Math.floor(mi / 2)];
+                    if (next?.id) { targetId = String(next.id).trim(); slot = mi % 2 === 0 ? "player1" : "player2"; }
+                }
+                const target = targetId ? byId.get(targetId) : null;
+                if (target && slot) target[slot] = null;
+            });
+        });
+
+        // 2. Every match loses its result.
+        for (const m of all) {
+            m.winner = null;
+            delete m.score;
+            delete m.sets;
+            delete m.outcome;
+        }
+
+        // 3. Round 1 BYEs advance again (a lone player wins and moves up).
+        (rounds[0]?.matches || []).forEach((m) => {
+            if (!m) return;
+            const p1 = hasPlayer(m.player1) ? m.player1 : null;
+            const p2 = hasPlayer(m.player2) ? m.player2 : null;
+            if (p1 && !p2) m.winner = "player1";
+            else if (!p1 && p2) m.winner = "player2";
+            else return;
+            const target = m.winnerTo ? byId.get(String(m.winnerTo).trim()) : null;
+            if (target && m.winnerToSlot) target[m.winnerToSlot] = p1 || p2;
+        });
+        const touchedByWalkover = settleWalkovers(rounds);
+
+        const { data: saved, error } = await supabaseAdmin
+            .from("event_brackets")
+            .update({ draw_data: bracketData, bracket_data: bracketData, updated_at: new Date().toISOString() })
+            .eq("id", bracket.id)
+            .select()
+            .maybeSingle();
+        if (error) throw error;
+
+        // 4. The scoreboard rows follow the bracket.
+        const { data: rows, error: rowsError } = await supabaseAdmin
+            .from("matches")
+            .select("id, bracket_match_id, event_id, category_id, bracket_id, round_name, match_index")
+            .eq("bracket_id", bracket.id);
+        if (rowsError) throw rowsError;
+        // Only a Round 1 match can be a BYE; later on a lone player is just waiting for an opponent.
+        const roundOneIds = new Set((rounds[0]?.matches || []).filter(Boolean).map((m) => String(m.id).trim()));
+        const payload = [];
+        for (const row of rows || []) {
+            const m = row.bracket_match_id ? byId.get(String(row.bracket_match_id).trim()) : null;
+            if (!m) continue;
+            const a = hasPlayer(m.player1) ? m.player1 : null;
+            const b = hasPlayer(m.player2) ? m.player2 : null;
+            payload.push({
+                bracket_id: row.bracket_id, bracket_match_id: row.bracket_match_id,
+                event_id: row.event_id, category_id: row.category_id, round_name: row.round_name, match_index: row.match_index,
+                player_a: a, player_b: b,
+                score: null, winner: null, status: roundOneIds.has(String(row.bracket_match_id).trim()) && ((a && !b) || (!a && b)) ? "BYE" : "SCHEDULED",
+                ...(outcomeColumns(m) || {}),
+            });
+        }
+        if (payload.length > 0) {
+            const { error: upsertError } = await supabaseAdmin
+                .from("matches")
+                .upsert(payload, { onConflict: "bracket_id,bracket_match_id", ignoreDuplicates: false });
+            if (upsertError) throw upsertError;
+        }
+
+        await invalidateMatchesCache(eventId);
+        return res.json({ success: true, bracket: saved, clearedMatches: payload.length, message: "Scores cleared. The draw is kept." });
+    } catch (err) {
+        console.error("RESET BRACKET SCORES ERROR:", err);
+        return res.status(500).json({ success: false, message: "Failed to reset bracket scores" });
     }
 };

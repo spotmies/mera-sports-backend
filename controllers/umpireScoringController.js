@@ -169,9 +169,8 @@ const missingPlayers = (row, sides) => ({
 });
 
 /**
- * Puts the winner on the next match's own row. Save & lock moves them in the
- * bracket, but its write to that row is rejected by the database (it lacks the
- * required columns), so without this the next umpire's row stays empty.
+ * Puts the winner on the next match's own row, so the next umpire's row is not
+ * left empty. Save & lock does the same; this covers a result it did not move.
  */
 const fillNextRow = async (ctx) => {
     const fresh = await loadMatchContext(ctx.row.id);

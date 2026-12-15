@@ -21,7 +21,7 @@ import { categoryOptions, evaluateSelections, isClosed, normalizeSelections, pla
 import { categoryHasCompetitionData } from "../utils/registrationReplace.js";
 import {
     badRequest, badRequestBody, categoryLabel, countCategoryEntries, DEFAULT_CATEGORY_FEE,
-    findEventCategory, INACTIVE_STATUS_FILTER, isTeamMatchType, loadActiveEventEntries, normalizeEventCategories, teamSizeRule,
+    findEventCategory, INACTIVE_STATUS_FILTER, isSingleCategoryOnly, isTeamMatchType, loadActiveEventEntries, normalizeEventCategories, teamSizeRule,
 } from "../utils/registrationRules.js";
 import { saveTeam } from "./instituteEntryController.js";
 import {
@@ -60,7 +60,7 @@ export const getAddEntryOptions = handle("ADD ENTRY OPTIONS", async (req, res) =
     const active = await loadActiveEventEntries(event);
     res.json({
         success: true,
-        event: { id: event.id, name: event.name },
+        event: { id: event.id, name: event.name, sport: event.sport || "", singleCategoryOnly: isSingleCategoryOnly(event) },
         categories: normalized.map((c) => ({
             id: String(c.id),
             label: categoryLabel(c),
@@ -230,12 +230,15 @@ const checkEntries = async (body) => {
     const warnings = [];
     if (isClosed(event, cat)) warnings.push("Registration for this category is closed.");
     const after = before + lines.filter((l) => l.ok).length;
-    if (cat.openings && after > cat.openings) warnings.push(`This takes the category to ${after} entries; it has ${cat.openings} places.`);
+    // The limit is the organiser's to change on the event, not the admin's to pass here.
+    const full = Boolean(cat.openings && after > cat.openings);
     if (await categoryHasCompetitionData(event, cat)) {
         warnings.push("Draws or matches already exist for this category. Added players are NOT placed in them.");
     }
-    return { event, cat, lines, warnings, roster };
+    return { event, cat, lines, warnings, roster, full, after };
 };
+
+const LIMIT_MESSAGE = "Registration limit reached! Please go to Events and edit the event to increase the participant limit.";
 
 const lineView = (line) => ({
     index: line.index, ok: line.ok, reason: line.reason, fee: line.fee, players: line.players, teamName: line.teamName,
@@ -243,12 +246,15 @@ const lineView = (line) => ({
 
 /** POST /api/admin/add-entries/preview { eventId, categoryId, entries: [{ playerIds, teamName? }] } */
 export const previewEntries = handle("ADD ENTRY PREVIEW", async (req, res) => {
-    const { lines, warnings } = await checkEntries(req.body);
-    res.json({ success: true, lines: lines.map(lineView), warnings });
+    const { lines, warnings, full } = await checkEntries(req.body);
+    res.json({ success: true, lines: lines.map(lineView), warnings, limitReached: full, ...(full ? { limitMessage: LIMIT_MESSAGE } : {}) });
 });
 
+/** What the event charges for the category (the same figure the options list shows). */
+const categoryFee = (event, cat) => cat.entryFee ?? normalizeEventCategories(event)[0]?.entryFee ?? DEFAULT_CATEGORY_FEE;
+
 /** The money of one submission, checked. */
-const readPayment = (body) => {
+const readPayment = (body, fee) => {
     const mode = String(body?.payment?.mode || "");
     if (!MODES[mode]) throw badRequest("Choose how this was paid: cash, UPI, bank transfer or free.", "BAD_PAYMENT");
     const note = String(body?.note || "").trim().slice(0, 300);
@@ -256,8 +262,9 @@ const readPayment = (body) => {
         if (!note) throw badRequest("Give the reason for a free entry.", "REASON_REQUIRED");
         return { mode, amount: 0, reference: "", note };
     }
-    const amount = Number(body?.payment?.amount);
-    if (!Number.isFinite(amount) || amount <= 0) throw badRequest("Enter the amount received for each entry.", "BAD_AMOUNT");
+    // The fee is the one set on the event: the admin cannot change it here.
+    const amount = Number(fee);
+    if (!Number.isFinite(amount) || amount <= 0) throw badRequest("This category has no entry fee. Choose Free instead.", "BAD_AMOUNT");
     const reference = String(body?.payment?.reference || "").trim().slice(0, 100);
     if (mode !== "cash" && !reference) throw badRequest("Enter the payment reference number.", "REFERENCE_REQUIRED");
     return { mode, amount, reference, note };
@@ -353,7 +360,6 @@ const adding = new Set();
  * `amount` is per entry (a player, or a pair / team).
  */
 export const addEntries = handle("ADD ENTRY", async (req, res) => {
-    const payment = readPayment(req.body);
     const key = String(req.body?.eventId || "");
     if (adding.has(key)) return res.status(409).json({ success: false, message: "Players are already being added to this event. Please wait a moment." });
     adding.add(key);
@@ -365,7 +371,9 @@ export const addEntries = handle("ADD ENTRY", async (req, res) => {
             return res.status(503).json({ success: false, message: "This is not available yet: the database update has not been run." });
         }
 
-        const { event, cat, lines, warnings, roster } = await checkEntries(req.body);
+        const { event, cat, lines, warnings, roster, full } = await checkEntries(req.body);
+        if (full) return res.status(409).json({ success: false, code: "LIMIT_REACHED", message: LIMIT_MESSAGE, warnings });
+        const payment = readPayment(req.body, categoryFee(event, cat));
         const refused = lines.find((l) => !l.ok);
         if (refused) return res.status(409).json({ success: false, message: refused.reason, lines: lines.map(lineView), warnings });
         if (warnings.length && req.body?.acceptWarnings !== true) {

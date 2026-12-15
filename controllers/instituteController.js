@@ -6,6 +6,9 @@ import { calculateAge } from "../utils/age.js";
 import { formatDateIST } from "../utils/dateFormat.js";
 import { getNextPlayerId } from "../utils/playerIdHelper.js";
 import { sendWelcomeWhatsApp } from "../utils/whatsapp.js";
+import { nameOfPlayer, samePlayerKey } from "../utils/samePlayer.js";
+import { validDob } from "../utils/dobPassword.js";
+import { normalizeGender } from "../utils/playerProfileFields.js";
 import { accountFields, accountTypeOf, hasRoster } from "../utils/instituteAccounts.js";
 
 /**
@@ -534,6 +537,12 @@ export const finalizeBulkImport = async (req, res) => {
                 continue;
             }
 
+            // A date that has not happened yet gives no age and a password nobody can use.
+            if (!validDob(parsedDob)) {
+                failed.push({ row, errorField: "dob", reason: "Date of Birth cannot be in the future." });
+                continue;
+            }
+
             // ── Aadhaar / mobile / pincode ───────────────────────────────────
             // Checked HERE, before any hashing or inserting, for the same reason
             // the DOB is: the frontend runs the identical rules, but the frontend
@@ -558,11 +567,20 @@ export const finalizeBulkImport = async (req, res) => {
                 continue;
             }
 
+            // Male or Female, saved exactly so. Categories match on it, so a word that is
+            // neither would leave the player unable to enter any category.
+            const rawGender = pickText(nrow, "gender", "sex");
+            const gender = rawGender ? normalizeGender(rawGender) : null;
+            if (rawGender && !gender) {
+                failed.push({ row, errorField: "gender", reason: `Gender must be "Male" or "Female" (found: "${rawGender}").` });
+                continue;
+            }
+
             // Plain-text DDMMYYYY password (same convention as manual registration)
             const [dobYear, dobMonth, dobDay] = parsedDob.split("-");
             const plainPassword = `${dobDay}${dobMonth}${dobYear}`;
 
-            parsedStudents.push({ row, nrow, fName, lName, parsedDob, plainPassword, digits });
+            parsedStudents.push({ row, nrow, fName, lName, parsedDob, plainPassword, digits, gender });
         }
 
         // ── PHASE 2: Throttled bcrypt hashing in batches of 2 ──────────────────
@@ -615,6 +633,26 @@ export const finalizeBulkImport = async (req, res) => {
             }
         }
 
+        // ── Players already registered ────────────────────────────────────────
+        // A family shares one mobile number, so the number alone says nothing:
+        // the same number AND the same name is the same player.
+        const registered = new Map();
+        const onNumber = new Map(); // mobile -> players already registered on it
+        const sheetMobiles = [...new Set(hashedStudents.map(s => s.digits.mobile).filter(Boolean))];
+        for (let i = 0; i < sheetMobiles.length; i += 100) {
+            const { data, error } = await supabaseAdmin
+                .from("users")
+                .select("player_id, name, first_name, last_name, mobile")
+                .eq("role", "player")
+                .in("mobile", sheetMobiles.slice(i, i + 100));
+            if (error) throw error;
+            for (const u of data || []) {
+                registered.set(samePlayerKey(u.mobile, nameOfPlayer(u)), u.player_id);
+                onNumber.set(u.mobile, (onNumber.get(u.mobile) || 0) + 1);
+            }
+        }
+        const addedNow = new Set();
+
         // ── PHASE 3: Sequential player_id generation + DB insert ──────────────
         // Player ID generation is deliberately kept sequential to guarantee
         // the DB sequence (P1001, P1002 …) is assigned without gaps or races.
@@ -626,7 +664,19 @@ export const finalizeBulkImport = async (req, res) => {
         // separate — this on the sequence, registration on a JS MAX(player_id)+1 —
         // the sequence lagged behind the real data and reissued live IDs, which is
         // how two players ended up holding P100133 and two more P100134 in prod.
-        for (const { row, nrow, fName, lName, parsedDob, plainPassword, hashedPassword, digits } of hashedStudents) {
+        for (const { row, nrow, fName, lName, parsedDob, plainPassword, hashedPassword, digits, gender } of hashedStudents) {
+            // Checked before an ID is taken, so a repeat does not use one up.
+            const playerKey = digits.mobile && `${fName}${lName}` ? samePlayerKey(digits.mobile, `${fName} ${lName}`) : null;
+            if (playerKey && addedNow.has(playerKey)) {
+                failed.push({ row, errorField: "mobile", reason: "This player is in the sheet twice (same name and mobile number). One copy was added." });
+                continue;
+            }
+            if (playerKey && registered.has(playerKey)) {
+                const existingId = registered.get(playerKey);
+                failed.push({ row, errorField: "mobile", reason: `Already registered with this name and mobile number${existingId ? ` (Player ID ${existingId})` : ""}. Add them with Add Registered Players instead.` });
+                continue;
+            }
+
             let newPlayerId;
             try {
                 newPlayerId = await getNextPlayerId();
@@ -655,7 +705,7 @@ export const finalizeBulkImport = async (req, res) => {
                 // column — a typed age is stale the moment it is typed, and dob is
                 // already validated above. Matches utils/age.js.
                 age: calculateAge(parsedDob),
-                gender: pickText(nrow, "gender", "sex") || null,
+                gender,
                 apartment: pickText(nrow, "apartment", "flat", "house", "addressline1") || null,
                 street: pickText(nrow, "street", "road", "area", "addressline2") || null,
                 city: pickText(nrow, "city", "town", "district") || null,
@@ -746,8 +796,15 @@ export const finalizeBulkImport = async (req, res) => {
 
                 failed.push({ row, errorField, reason });
             } else {
+                if (playerKey) addedNow.add(playerKey);
                 console.log(`[BULK-IMPORT] ✓ Inserted ${student.first_name} ${student.last_name} as ${student.player_id}`);
-                successful.push({ first_name: student.first_name, last_name: student.last_name, email: student.email, player_id: student.player_id });
+                // Added, but a typed number that belongs to someone else would show this
+                // player to them. A family's number is fine, so only tell the coach.
+                const already = student.mobile ? onNumber.get(student.mobile) || 0 : 0;
+                successful.push({
+                    first_name: student.first_name, last_name: student.last_name, email: student.email, player_id: student.player_id,
+                    ...(already > 0 ? { warning: `Mobile ${student.mobile} already has ${already} other player${already === 1 ? "" : "s"} registered. Anyone signing in with that number will see this player. Check the number is right.` } : {}),
+                });
 
                 // Welcome WhatsApp — sends name, Player ID and plain-text password.
                 // sendWelcomeWhatsApp catches all errors internally and returns {ok}

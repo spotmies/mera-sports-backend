@@ -9,6 +9,7 @@ import {
     generateLeagueMatches,
     generateMatchesFromBracket,
     getMatches,
+    reorderGroupMatches,
     updateMatchScore,
     updateRoundSelectedSets
 } from "../controllers/matchController.js";
@@ -70,6 +71,10 @@ router.post("/:eventId/finalize", byEventParam, finalizeGuard, finalizeRoundMatc
 // Update selected sets (Best of N) for a bracket round
 // POST /api/admin/matches/round-sets
 router.post("/round-sets/update", byBodyEvent, roundSetsGuard, updateRoundSelectedSets);
+
+// Move a match up or down inside its group (saves the new play order)
+// POST /api/admin/matches/reorder  { eventId, categoryId, orderedIds }
+router.post("/reorder", byBodyEvent, roundSetsGuard, reorderGroupMatches);
 
 // Clear ONLY scores for a category (MUST come before full delete route)
 // DELETE /api/admin/matches/category/:eventId/scores?categoryId=xxx&categoryName=xxx&roundName=...

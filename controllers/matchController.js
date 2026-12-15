@@ -2531,16 +2531,18 @@ export const finalizeRoundMatches = async (req, res) => {
                             }
                         }
 
-                        // Perform bulk update for downstream matches
-                        if (downstreamUpdates.size > 0) {
-                            try {
-                                await supabaseAdmin
-                                    .from('matches')
-                                    .upsert(Array.from(downstreamUpdates.values()), {
-                                        onConflict: 'bracket_id,bracket_match_id'
-                                    });
-                            } catch (dbUpdateErr) {
-                                console.error("Failed to bulk update downstream matches in DB:", dbUpdateErr);
+                        // Put the moved players on the next matches' own rows. Update, not upsert:
+                        // these carry only the player columns, so the database rejects them as
+                        // inserts. A finished match is left as it is.
+                        for (const { bracket_id, bracket_match_id, ...fields } of downstreamUpdates.values()) {
+                            const { error: nextRowError } = await supabaseAdmin
+                                .from('matches')
+                                .update(fields)
+                                .eq('bracket_id', bracket_id)
+                                .eq('bracket_match_id', bracket_match_id)
+                                .neq('status', 'COMPLETED');
+                            if (nextRowError) {
+                                console.error(`Failed to update downstream match ${bracket_match_id} in DB:`, nextRowError);
                             }
                         }
 
@@ -3421,5 +3423,89 @@ export const getMatches = async (req, res) => {
             message: "Failed to fetch matches",
             error: error.message
         });
+    }
+};
+
+
+/**
+ * Save a new play order for the matches of ONE group.
+ * POST /api/admin/matches/reorder  { eventId, categoryId, orderedIds: [matchId, ...] }
+ *
+ * The matches keep the match_index slots they already hold; only which match sits in
+ * which slot changes, so matches of other groups are not moved. Also marks the league
+ * config "matchOrderManual" so screens stop re-spreading the order on display.
+ */
+export const reorderGroupMatches = async (req, res) => {
+    const { eventId, categoryId, orderedIds } = req.body || {};
+    const fail = (status, message) => res.status(status).json({ success: false, message });
+    try {
+        if (!eventId || !categoryId) return fail(400, "Event and category are required");
+        if (!Array.isArray(orderedIds) || orderedIds.length < 2 || orderedIds.length > 500) {
+            return fail(400, "orderedIds must list the matches of one group");
+        }
+        const ids = orderedIds.map((id) => String(id));
+        if (new Set(ids).size !== ids.length) return fail(400, "orderedIds has a repeated match");
+
+        const { data: rows, error } = await supabaseAdmin
+            .from('matches')
+            .select('id, event_id, category_id, bracket_id, round_name, match_index, player_a, player_b, status')
+            .in('id', ids);
+        if (error) throw error;
+        if (!rows || rows.length !== ids.length) return fail(404, "Some matches were not found");
+
+        const groupOf = (m) => String(m.player_a?.group || m.player_b?.group || 'A').toUpperCase();
+        const first = rows[0];
+        const sameGroup = rows.every((m) =>
+            String(m.event_id) === String(eventId) &&
+            String(m.category_id) === String(categoryId) &&
+            String(m.round_name || '').trim().toUpperCase() === 'LEAGUE' &&
+            String(m.bracket_id) === String(first.bracket_id) &&
+            groupOf(m) === groupOf(first)
+        );
+        if (!sameGroup) return fail(400, "Matches must be league matches of one group of this category");
+
+        const slots = rows.map((m) => m.match_index).sort((a, b) => a - b);
+        if (slots.some((n) => !Number.isInteger(n))) return fail(400, "Matches have no order to change");
+
+        const byId = new Map(rows.map((m) => [String(m.id), m]));
+        const target = ids.map((id, i) => ({ id, from: byId.get(id).match_index, to: slots[i] }));
+        const moving = target.filter((t) => t.from !== t.to);
+
+        if (moving.length > 0) {
+            // (bracket_id, round_name, match_index) is unique, so park the moving rows on free numbers first.
+            const park = 1000000 + Math.max(...slots);
+            const restore = async () => {
+                for (const t of moving) {
+                    await supabaseAdmin.from('matches').update({ match_index: t.from }).eq('id', t.id);
+                }
+            };
+            try {
+                for (const [k, t] of moving.entries()) {
+                    const { error: e1 } = await supabaseAdmin.from('matches').update({ match_index: park + k }).eq('id', t.id);
+                    if (e1) throw e1;
+                }
+                for (const t of moving) {
+                    const { error: e2 } = await supabaseAdmin.from('matches').update({ match_index: t.to }).eq('id', t.id);
+                    if (e2) throw e2;
+                }
+            } catch (e) {
+                await restore();
+                throw e;
+            }
+        }
+
+        // Remember that the order is the admin's, so it is shown as saved.
+        const { data: league } = await supabaseAdmin
+            .from('leagues').select('id, rules').eq('event_id', eventId).eq('category_id', String(categoryId)).maybeSingle();
+        if (league && league.rules?.matchOrderManual !== true) {
+            await supabaseAdmin.from('leagues')
+                .update({ rules: { ...(league.rules || {}), matchOrderManual: true } }).eq('id', league.id);
+        }
+
+        await invalidateMatchesCache(eventId);
+        return res.json({ success: true, moved: moving.length });
+    } catch (err) {
+        console.error("reorderGroupMatches error:", err?.message || err);
+        return fail(500, "Failed to save the match order");
     }
 };

@@ -21,7 +21,7 @@ const RULES = [
     [new RegExp(`^/admin/matches/(?:generate|generate-league|category)/${SEG}`), "play", "param"],
     [new RegExp(`^/admin/matches/${SEG}/finalize$`), "play", "param"],
     [new RegExp(`^/admin/matches/(${UUID})(?:/(?:score|outcome))?$`), "play", "match"],
-    [/^\/admin\/matches(?:\/bulk|\/round-sets\/update)?$/, "play", "body"],
+    [/^\/admin\/matches(?:\/bulk|\/reorder|\/round-sets\/update)?$/, "play", "body"],
     // draws, groups and heats
     [new RegExp(`^/admin/events/${SEG}/(?:categories|league|heat-assignments|brackets|matches|draws)(?:/|$)`), "play", "param"],
     [/^\/admin\/brackets$/, "play", "body"],

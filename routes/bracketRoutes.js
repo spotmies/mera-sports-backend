@@ -17,6 +17,7 @@ import {
     recordResult,
     replaceRoundMatches,
     resetBracket,
+    resetBracketScores,
     updateBracketMatch,
     uploadCategoryMedia,
     validateBracketDraw
@@ -83,6 +84,10 @@ router.delete("/events/:id/categories/media/:mediaId", verifyAdmin, eventAccess,
 // Reset bracket
 router.post("/events/:id/categories/:categoryId/bracket/reset", verifyAdmin, eventAccess, categoryGuard, resetBracket);
 router.post("/events/:id/categories/bracket/reset", verifyAdmin, eventAccess, categoryGuard, resetBracket); // Alternative
+
+// Clear scores and winners, keep the draw
+router.post("/events/:id/categories/:categoryId/bracket/reset-scores", verifyAdmin, eventAccess, categoryGuard, resetBracketScores);
+router.post("/events/:id/categories/bracket/reset-scores", verifyAdmin, eventAccess, categoryGuard, resetBracketScores); // Alternative
 
 // Delete bracket (unpublished only)
 router.delete("/events/:id/categories/:categoryId/bracket", verifyAdmin, eventAccess, categoryGuard, deleteCategoryBracket);

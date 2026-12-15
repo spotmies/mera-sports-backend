@@ -196,6 +196,8 @@ export const saveLeagueConfig = async (req, res) => {
             // Walkover score and both-absent points: kept only when set, so older configs are unchanged
             ...(typeof rules?.walkoverScore === "number" && rules.walkoverScore > 0 ? { walkoverScore: rules.walkoverScore } : {}),
             ...(typeof rules?.bothAbsentPoints === "number" && rules.bothAbsentPoints !== 0 ? { bothAbsentPoints: rules.bothAbsentPoints } : {}),
+            // Admin moved matches inside a group: keep the saved order instead of re-spreading it
+            ...(rules?.matchOrderManual === true ? { matchOrderManual: true } : {}),
             // Preserve league mode (regular or team)
             ...(rules?.leagueMode ? { leagueMode: String(rules.leagueMode) } : {}),
             // Keep backend format fields for backward compatibility

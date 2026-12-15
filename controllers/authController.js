@@ -23,6 +23,7 @@ import { cleanFlatBuildingWing, cleanTshirtSize, normalizeGender } from "../util
 import { invalidateDashboardCache } from "../utils/dashboardCache.js";
 import { ACCOUNT_TYPES, accountFields, isMissingColumn } from "../utils/instituteAccounts.js";
 import { logProfileChanges } from "../utils/profileChangeLog.js";
+import { alreadyRegisteredMessage, nameOfPlayer, samePlayerKey } from "../utils/samePlayer.js";
 
 /* ================= FORGOT PASSWORD ================= */
 
@@ -463,7 +464,14 @@ export const verifyRegistrationOtp = async (req, res) => {
         const verified = await verifyEmailOtp(email, otp);
 
         if (verified) {
-            res.json({ success: true, message: "OTP Verified Successfully" });
+            // Proof for register-player: this email was verified, so the form's
+            // "OTP done" is no longer taken on the page's word.
+            const emailVerificationToken = jwt.sign(
+                { type: "email_verified", email: String(email).trim().toLowerCase() },
+                process.env.JWT_SECRET,
+                { expiresIn: "30m" }
+            );
+            res.json({ success: true, message: "OTP Verified Successfully", emailVerificationToken });
         } else {
             res.status(400).json({ success: false, message: "Invalid OTP or Session Expired" });
         }
@@ -594,6 +602,17 @@ const hasVerifiedMobile = (token, mobile) => {
     }
 };
 
+// The token verifyRegistrationOtp issues, for this exact email.
+const hasVerifiedEmail = (token, email) => {
+    if (!token || !email) return false;
+    try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        return decoded.type === "email_verified" && decoded.email === String(email).trim().toLowerCase();
+    } catch {
+        return false;
+    }
+};
+
 // Oldest first; unknown ages last; ties keep the earliest registered.
 const oldestFirst = (a, b) =>
     (resolveAge(b) ?? -1) - (resolveAge(a) ?? -1)
@@ -706,16 +725,16 @@ const joinMobileFamily = async (newcomer, onNumber) => {
 export const registerPlayer = async (req, res) => {
     try {
         const {
-            firstName, lastName, mobile: rawMobile, email, dob,
+            firstName, lastName, mobile: rawMobile, email, dob: rawDob,
             apartment, street, flatBuildingWing, tshirtSize, city, state, pincode, country,
-            aadhaar, schoolDetails, photos, isVerified, gender
+            aadhaar, schoolDetails, photos, gender
         } = req.body;
 
         const missing = [];
         if (!firstName) missing.push("First Name");
         if (!lastName) missing.push("Last Name");
         if (!rawMobile) missing.push("Mobile");
-        if (!dob) missing.push("Date of Birth");
+        if (!rawDob) missing.push("Date of Birth");
         if (!gender) missing.push("Gender");
 
         if (missing.length > 0) {
@@ -724,6 +743,22 @@ export const registerPlayer = async (req, res) => {
         // Stored as the bare 10 digits whatever the person typed (+91, spaces...).
         const mobile = normalizeIndianMobile(rawMobile);
         if (!mobile) return res.status(400).json({ message: INDIAN_MOBILE_MESSAGE });
+
+        // The OTP must have been done: for this mobile (WhatsApp) or for this email. This
+        // used to rest on the page's own `isVerified`, which anyone could send.
+        const proven = hasVerifiedMobile(req.body.mobileVerificationToken, mobile)
+            || hasVerifiedEmail(req.body.emailVerificationToken, email);
+        if (!proven) {
+            return res.status(403).json({
+                code: "OTP_REQUIRED",
+                message: "Please verify your mobile number or email with an OTP before registering.",
+            });
+        }
+
+        // A real date from 1900 to today, as YYYY-MM-DD (a time part is dropped). The
+        // form checks this too, but the server is what writes the account.
+        const dob = validDob(String(rawDob).slice(0, 10));
+        if (!dob) return res.status(400).json({ message: "Enter a valid date of birth." });
 
         // The signup form offers Male / Female; category eligibility matches on it.
         const normalizedGender = normalizeGender(gender);
@@ -769,7 +804,7 @@ export const registerPlayer = async (req, res) => {
 
         const { data: duplicates } = await supabaseAdmin
             .from("users")
-            .select("id, mobile, email, aadhaar, age, dob, role, created_at")
+            .select("id, player_id, name, first_name, last_name, mobile, email, aadhaar, age, dob, role, created_at")
             .or(duplicateFilters.join(','));
 
         // Accounts already on this number; the new account joins their family (6b).
@@ -790,6 +825,16 @@ export const registerPlayer = async (req, res) => {
                 return res.status(403).json({
                     code: "MOBILE_OTP_REQUIRED",
                     message: "This mobile number is already registered. Verify it with the WhatsApp OTP to join that family.",
+                });
+            }
+
+            // Asked only after the OTP: the number belongs to this person now, so they
+            // may hear who is on it. The same name on the same number is the same player.
+            const sameName = mobileMatches.find(u => samePlayerKey(u.mobile, nameOfPlayer(u)) === samePlayerKey(mobile, `${firstName} ${lastName}`));
+            if (sameName) {
+                return res.status(409).json({
+                    code: "PLAYER_ALREADY_REGISTERED",
+                    message: alreadyRegisteredMessage(`${firstName} ${lastName}`, sameName),
                 });
             }
         }
@@ -830,7 +875,8 @@ export const registerPlayer = async (req, res) => {
                 photos: photoUrl,
                 password: password,
                 role: 'player',
-                verification: isVerified ? 'verified' : 'pending',
+                // The proof above passed.
+                verification: 'verified',
                 gender: normalizedGender,
                 // Only sent when filled in, so a database that has not yet run
                 // add_flat_building_wing_and_tshirt_size.sql keeps registering

@@ -17,6 +17,7 @@ import { firstPassword, validDob, dobPassword as defaultPassword } from "../util
 import { loadEntryHistory, loadRefusedRequests } from "../utils/entryHistory.js";
 import { ADDRESS_DETAILS } from "../utils/eventPlayerDetails.js";
 import { logProfileChanges } from "../utils/profileChangeLog.js";
+import { alreadyRegisteredMessage, findSamePlayer } from "../utils/samePlayer.js";
 
 /* ================= FAMILY VIEW HELPERS ================= */
 
@@ -576,6 +577,15 @@ export const addFamilyMember = async (req, res) => {
             .maybeSingle();
         if (!anchor) return res.status(404).json({ message: "Player not found" });
 
+        // The same name on the family's number is the same player.
+        const sameName = await findSamePlayer(anchor.mobile, name);
+        if (sameName) {
+            return res.status(409).json({
+                code: "PLAYER_ALREADY_REGISTERED",
+                message: alreadyRegisteredMessage(name, sameName).replace("Please sign in instead.", "Check the Family tab, or switch to that profile."),
+            });
+        }
+
         // Check email uniqueness (if provided)
         if (email) {
             const { data: emailExists } = await supabaseAdmin
@@ -593,7 +603,7 @@ export const addFamilyMember = async (req, res) => {
         // Any age may be added. Each member logs in with their own password
         // (their DOB) and everyone in the family can switch to them.
         const age = calculateAge(dob);
-        if (age === null) {
+        if (age === null || !validDob(dob)) {
             return res.status(400).json({ message: "Invalid date of birth" });
         }
 
