@@ -408,6 +408,22 @@ export const playsIn = async (entrants, umpireMobile) => {
     return false;
 };
 
+const OWN_CHUNK = 40;
+
+/**
+ * Marks the views (matches or heats) the umpire plays in, for a whole list: one
+ * look-up for everybody, and one by one only when they are among them.
+ * items: [{ view, entrants }]
+ */
+export const flagOwn = async (items, umpireMobile) => {
+    const open = items.filter((i) => i.view.status !== "done" && i.entrants.length);
+    for (let at = 0; at < open.length; at += OWN_CHUNK) {
+        const part = open.slice(at, at + OWN_CHUNK);
+        if (!(await playsIn(part.flatMap((i) => i.entrants), umpireMobile))) continue;
+        await Promise.all(part.map(async (i) => { i.view.ownMatch = await playsIn(i.entrants, umpireMobile); }));
+    }
+};
+
 // ─── Running the admin's Save & lock and walkover handlers ───────────────────
 
 /** Runs an Express handler in-process and returns what it would have sent. */
@@ -468,6 +484,25 @@ export const logScore = async ({ row, action, by, before = null, after = null, r
 };
 
 export const resultOf = (row) => (row ? { status: row.status, winner: row.winner ?? null, score: row.score ?? null } : null);
+
+// ─── Resetting scores ────────────────────────────────────────────────────────
+
+/**
+ * The admin reset these matches' scores: what an umpire had typed or submitted
+ * goes too, and an umpire's open screen is out of date. The umpire and court stay.
+ */
+export const clearUmpireMarks = async (matchIds) => {
+    for (let i = 0; i < matchIds.length; i += 100) {
+        const { error } = await supabaseAdmin.from("matches")
+            .update({ umpire_draft: null, umpire_draft_at: null, umpire_submitted_at: null, updated_at: new Date().toISOString() })
+            .in("id", matchIds.slice(i, i + 100));
+        if (error) {
+            // Before the umpire migration these columns do not exist: nothing to clear.
+            if (!["42703", "PGRST204"].includes(error.code)) console.error("UMPIRE CLEAR MARKS ERROR:", error.message || error);
+            return;
+        }
+    }
+};
 
 // ─── Redoing a draw keeps the umpires and courts ─────────────────────────────
 

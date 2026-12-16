@@ -5,7 +5,7 @@ import { cacheGet, cacheSet } from "../config/redisClient.js";
 import { validateBracketIntegrity } from "../middleware/bracketValidation.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { orderRoundRobinPairs } from "../utils/roundRobinOrder.js";
-import { restoreAssignments } from "../utils/umpireScoring.js";
+import { clearUmpireMarks, restoreAssignments } from "../utils/umpireScoring.js";
 import {
     MATCHES_CACHE_TTL,
     invalidateMatchesCache,
@@ -2918,6 +2918,7 @@ export const clearCategoryScores = async (req, res) => {
 
             updatedCount += Array.isArray(updated) ? updated.length : 0;
         }
+        await clearUmpireMarks(matchIds);
 
         await invalidateMatchesCache(eventId);
         return res.status(200).json({

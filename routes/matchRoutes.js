@@ -16,6 +16,7 @@ import {
 import { recordMatchOutcome, undoMatchOutcome } from "../controllers/matchOutcomeController.js";
 import { fromBody, fromParam, fromRow, requireEventAccess } from "../middleware/eventAccess.js";
 import { categoryScope, newMatchesScope } from "../middleware/sportCategoryScope.js";
+import { lockFinalize, lockOutcome, lockScore } from "../middleware/umpireLock.js";
 import { verifyAdmin } from "../middleware/rbacMiddleware.js";
 
 const router = express.Router();
@@ -66,7 +67,7 @@ router.post("/bulk", byBulkMatches, newMatchesScope, createMatchesBulk);
 
 // Finalize all matches in a round (calculate winners and set COMPLETED)
 // POST /api/admin/matches/:eventId/finalize
-router.post("/:eventId/finalize", byEventParam, finalizeGuard, finalizeRoundMatches);
+router.post("/:eventId/finalize", byEventParam, finalizeGuard, lockFinalize, finalizeRoundMatches);
 
 // Update selected sets (Best of N) for a bracket round
 // POST /api/admin/matches/round-sets
@@ -86,11 +87,11 @@ router.delete("/category/:eventId", byEventParam, removalGuard, deleteCategoryMa
 
 // Update score and status
 // PUT /api/admin/matches/:matchId/score
-router.put("/:matchId/score", byMatchRow, updateMatchScore);
+router.put("/:matchId/score", byMatchRow, lockScore, updateMatchScore);
 
 // Result without play (knockout, league, pool): walkover, retired, disqualified (and undo)
 // POST | DELETE /api/admin/matches/:matchId/outcome
-router.post("/:matchId/outcome", byMatchRow, recordMatchOutcome);
+router.post("/:matchId/outcome", byMatchRow, lockOutcome, recordMatchOutcome);
 router.delete("/:matchId/outcome", byMatchRow, undoMatchOutcome);
 
 // Delete match (MUST come before GET /:eventId to avoid conflicts)

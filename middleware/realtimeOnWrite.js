@@ -27,6 +27,7 @@ const RULES = [
     [/^\/admin\/brackets$/, "play", "body"],
     [new RegExp(`^/admin/brackets/${SEG}$`), "play", "bracket"],
     // umpires
+    [new RegExp(`^/admin/events/${SEG}/umpires(?:/|$)`), "umpires", "param"],
     [new RegExp(`^/umpire/matches/(${UUID})/draft$`), "draft", "match"],
     [new RegExp(`^/umpire/matches/(${UUID})/(?:submit|outcome)$`), "play", "match"],
     [new RegExp(`^/umpire/events/${SEG}/heats/[^/]+/[^/]+/draft$`), "draft", "param"],

@@ -24,6 +24,7 @@ import {
 } from "../controllers/bracketController.js";
 import { fromParam, requireEventAccess } from "../middleware/eventAccess.js";
 import { categoryScope } from "../middleware/sportCategoryScope.js";
+import { lockBracketResult } from "../middleware/umpireLock.js";
 import { verifyAdmin } from "../middleware/rbacMiddleware.js";
 
 // Every route here acts on one event (:id); admins may only touch events they manage.
@@ -70,8 +71,8 @@ router.post("/events/:id/categories/:categoryId/bracket/round/replace", verifyAd
 router.post("/events/:id/categories/bracket/round/replace", verifyAdmin, eventAccess, categoryGuard, replaceRoundMatches); // Alternative with categoryLabel
 
 // Set match result
-router.post("/events/:id/categories/:categoryId/bracket/result", verifyAdmin, eventAccess, categoryGuard, recordResult);
-router.post("/events/:id/categories/bracket/result", verifyAdmin, eventAccess, categoryGuard, recordResult); // Alternative
+router.post("/events/:id/categories/:categoryId/bracket/result", verifyAdmin, eventAccess, categoryGuard, lockBracketResult, recordResult);
+router.post("/events/:id/categories/bracket/result", verifyAdmin, eventAccess, categoryGuard, lockBracketResult, recordResult); // Alternative
 
 // Publish/Unpublish
 router.post("/events/:id/categories/:categoryId/publish", verifyAdmin, eventAccess, categoryGuard, publishCategoryDraw);

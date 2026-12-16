@@ -11,7 +11,7 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { normalizeTime, timeToCs } from "../utils/heatTime.js";
-import { categoryLabel, memberNames, playsIn } from "../utils/umpireScoring.js";
+import { categoryLabel, flagOwn, memberNames, playsIn } from "../utils/umpireScoring.js";
 
 const MARKS = ["DNS", "DNF", "DSQ"];
 const MAX_COURT = 40;
@@ -84,8 +84,8 @@ const heatView = (assignment, league, event) => {
     };
 };
 
-/** The umpire's heats, on one event or on all. */
-export const heatsForUmpire = async (umpireId, eventId = null) => {
+/** The umpire's heats, on one event or on all. With their mobile, heats they race in are marked. */
+export const heatsForUmpire = async (umpireId, eventId = null, mobile = null) => {
     let query = supabaseAdmin.from("heat_umpires").select("*").eq("umpire_id", umpireId);
     if (eventId != null) query = query.eq("event_id", eventId);
     const { data: rows, error } = await query;
@@ -99,13 +99,17 @@ export const heatsForUmpire = async (umpireId, eventId = null) => {
         read(supabaseAdmin.from("events").select("id, categories").in("id", eventIds)),
         read(supabaseAdmin.from("leagues").select("event_id, category_id, category_label, participants, rules").in("event_id", eventIds)),
     ]);
-    return rows
-        .map((r) => heatView(
-            r,
-            (leagues || []).find((l) => String(l.event_id) === String(r.event_id) && String(l.category_id) === r.category_key),
-            (events || []).find((e) => String(e.id) === String(r.event_id)),
-        ))
-        .filter(Boolean)
+    const items = rows
+        .map((r) => {
+            const league = (leagues || []).find((l) => String(l.event_id) === String(r.event_id) && String(l.category_id) === r.category_key);
+            const view = heatView(r, league, (events || []).find((e) => String(e.id) === String(r.event_id)));
+            if (!view) return null;
+            const inHeat = new Set(view.lanes.map((l) => l.playerId));
+            return { view, entrants: (league.participants || []).filter((p) => inHeat.has(String(p.id))) };
+        })
+        .filter(Boolean);
+    if (mobile) await flagOwn(items, mobile);
+    return items.map((i) => i.view)
         .sort((a, b) => Number(a.status === "done") - Number(b.status === "done")
             || a.category.localeCompare(b.category) || a.round - b.round || a.heatNumber - b.heatNumber);
 };
@@ -120,6 +124,17 @@ export const unassignHeats = async ({ umpireId, eventId = null }) => {
         throw error;
     }
     return (data || []).length;
+};
+
+/**
+ * The admin cleared this round's times: typed times not yet submitted go too,
+ * and an umpire's open screen is out of date. The umpire and court stay.
+ */
+export const clearHeatDrafts = async (eventId, categoryKey) => {
+    const { error } = await supabaseAdmin.from("heat_umpires")
+        .update({ draft: null, updated_at: now() })
+        .eq("event_id", eventId).eq("category_key", categoryKey).is("submitted_at", null);
+    if (error && !missingTable(error)) console.error("UMPIRE CLEAR HEAT DRAFTS ERROR:", error.message || error);
 };
 
 /**

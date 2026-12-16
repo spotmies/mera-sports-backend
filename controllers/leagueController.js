@@ -1,4 +1,4 @@
-import { keepUmpireHeats } from "./umpireHeatController.js";
+import { clearHeatDrafts, keepUmpireHeats } from "./umpireHeatController.js";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { invalidateMatchesCache } from "../utils/matchesCache.js";
@@ -312,6 +312,9 @@ export const saveLeagueConfig = async (req, res) => {
             throw error;
         }
 
+        if (isHeatConfig && categoryIdValue && req.body.clearUmpireDrafts === true) {
+            await clearHeatDrafts(eventId, categoryIdValue);
+        }
         
         //console.log(`✅ League saved successfully for categoryId=${categoryId}`);
 

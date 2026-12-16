@@ -23,6 +23,7 @@ import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { INDIAN_MOBILE_MESSAGE, normalizeIndianMobile } from "../utils/phone.js";
 
 const MIN_PASSWORD = 6;
+const MAX_PASSWORD = 100;
 const UMPIRE_FIELDS = "id, name, mobile, email, password, active, created_by, created_at, updated_at, last_login";
 const EVENT_FIELDS = "id, public_id, name, sport, sports, venue, location, city, start_date, end_date, start_time, status, banner_url";
 
@@ -351,25 +352,116 @@ export const umpireSendOtp = handle("OTP SEND", async (req, res) => {
     }
 });
 
-// POST /api/umpire/auth/otp/verify  { mobile, otp, sessionId }
-export const umpireVerifyOtp = handle("OTP VERIFY", async (req, res) => {
+/** The umpire who typed a correct OTP, or null once the refusal has been sent. */
+const umpireByOtp = async (req, res) => {
     const mobile = normalizeIndianMobile(req.body?.mobile);
     const { otp, sessionId } = req.body || {};
-    if (!mobile) return refuse(res, 400, INDIAN_MOBILE_MESSAGE);
+    const stop = (status, message, code) => { refuse(res, status, message, code); return null; };
+    if (!mobile) return stop(400, INDIAN_MOBILE_MESSAGE);
     if (!otp || !mobileOtpSessionMatches(sessionId, mobile)) {
-        return refuse(res, 400, "This OTP was not sent to that mobile number. Please request a new OTP.");
+        return stop(400, "This OTP was not sent to that mobile number. Please request a new OTP.");
     }
     if (!(await takeAttempt(`umpire-otp-try:${mobile}`, OTP_MAX_TRIES, OTP_WINDOW_SECONDS))) {
-        return refuse(res, 429, `Too many wrong OTP attempts. Try again in ${waitText(await attemptWait(`umpire-otp-try:${mobile}`))}, or sign in with your password if you have one.`);
+        return stop(429, `Too many wrong OTP attempts. Try again in ${waitText(await attemptWait(`umpire-otp-try:${mobile}`))}, or sign in with your password if you have one.`);
     }
-    if (!(await verifyMobileOtp(sessionId, String(otp)))) return refuse(res, 400, "Wrong or expired OTP.");
+    if (!(await verifyMobileOtp(sessionId, String(otp)))) return stop(400, "Wrong or expired OTP.");
     await clearAttempts(`umpire-otp-try:${mobile}`);
 
     // Read again after the OTP: the account may have been turned off meanwhile.
     const umpire = await umpireOnMobile(mobile);
-    if (!umpire) return refuse(res, 404, NOT_AN_UMPIRE, "NOT_AN_UMPIRE");
-    if (!umpire.active) return refuse(res, 403, TURNED_OFF, "UMPIRE_INACTIVE");
+    if (!umpire) return stop(404, NOT_AN_UMPIRE, "NOT_AN_UMPIRE");
+    if (!umpire.active) return stop(403, TURNED_OFF, "UMPIRE_INACTIVE");
+    return umpire;
+};
+
+// POST /api/umpire/auth/otp/verify  { mobile, otp, sessionId }
+export const umpireVerifyOtp = handle("OTP VERIFY", async (req, res) => {
+    const umpire = await umpireByOtp(req, res);
+    if (umpire) res.json(await session(umpire));
+});
+
+// ─── Umpire: password ────────────────────────────────────────────────────────
+
+const passwordProblem = (password) =>
+    password.length < MIN_PASSWORD || password.length > MAX_PASSWORD
+        ? `The new password needs ${MIN_PASSWORD} to ${MAX_PASSWORD} characters.`
+        : "";
+
+/** Saves the umpire's own new password and forgets their failed sign-ins. */
+const savePassword = async (umpire, password) => {
+    await read(
+        supabaseAdmin.from("umpires")
+            .update({ password: await bcrypt.hash(password, 10), updated_at: new Date().toISOString() })
+            .eq("id", umpire.id).select("id")
+    );
+    await clearAttempts(`umpire-login:${umpire.mobile}`);
+    if (umpire.email) await clearAttempts(`umpire-login:${umpire.email}`);
+};
+
+// POST /api/umpire/auth/password/reset  { mobile, otp, sessionId, newPassword }
+// Forgotten password: a WhatsApp OTP proves it is them, then they are signed in.
+export const umpireResetPassword = handle("PASSWORD RESET", async (req, res) => {
+    const password = String(req.body?.newPassword || "");
+    // Checked first, so a bad password does not use up the OTP.
+    const problem = passwordProblem(password);
+    if (problem) return refuse(res, 400, problem);
+    const umpire = await umpireByOtp(req, res);
+    if (!umpire) return;
+    await savePassword(umpire, password);
     res.json(await session(umpire));
+});
+
+// POST /api/umpire/password  { currentPassword, newPassword }
+// Signed in. An account without a password (OTP only) sets its first one.
+// Refusals are 400, never 401: the umpire app signs out on a 401.
+export const umpireChangePassword = handle("PASSWORD CHANGE", async (req, res) => {
+    const current = String(req.body?.currentPassword || "");
+    const password = String(req.body?.newPassword || "");
+    const problem = passwordProblem(password);
+    if (problem) return refuse(res, 400, problem);
+
+    const umpire = await read(supabaseAdmin.from("umpires").select(UMPIRE_FIELDS).eq("id", req.umpire.id).maybeSingle());
+    if (!umpire) return refuse(res, 404, "Umpire not found.");
+    if (umpire.password) {
+        if (!current) return refuse(res, 400, "Enter your current password.");
+        const key = `umpire-password:${umpire.id}`;
+        if (!(await takeAttempt(key, LOGIN_MAX_TRIES, OTP_WINDOW_SECONDS))) {
+            return refuse(res, 429, `Too many wrong passwords. Try again in ${waitText(await attemptWait(key))}, or reset it with a WhatsApp OTP.`);
+        }
+        let ok = false;
+        try { ok = await bcrypt.compare(current, umpire.password); } catch { ok = false; }
+        if (!ok) return refuse(res, 400, "The current password is wrong.", "WRONG_PASSWORD");
+        await clearAttempts(key);
+        if (current === password) return refuse(res, 400, "The new password is the same as the current one.");
+    }
+    await savePassword(umpire, password);
+    res.json({ success: true });
+});
+
+// ─── Umpire: profile ─────────────────────────────────────────────────────────
+
+// GET /api/umpire/profile
+export const umpireProfile = handle("PROFILE", async (req, res) => {
+    const umpire = await read(supabaseAdmin.from("umpires").select(`${UMPIRE_FIELDS}, previous_login`).eq("id", req.umpire.id).maybeSingle());
+    if (!umpire) return refuse(res, 401, "Please sign in", "UMPIRE_SIGN_IN");
+    const panel = await read(supabaseAdmin.from("event_umpires").select("event_id").eq("umpire_id", umpire.id));
+    const names = await adminNames([umpire.created_by]);
+    res.json({
+        success: true,
+        profile: {
+            name: umpire.name,
+            mobile: umpire.mobile,
+            email: umpire.email || null,
+            active: umpire.active !== false,
+            hasPassword: Boolean(umpire.password),
+            addedBy: umpire.created_by ? names.get(String(umpire.created_by)) || "Admin" : null,
+            addedAt: umpire.created_at,
+            updatedAt: umpire.updated_at || null,
+            lastLogin: umpire.last_login || null,
+            previousLogin: umpire.previous_login || null,
+            events: (panel || []).length,
+        },
+    });
 });
 
 // ─── Umpire: home ────────────────────────────────────────────────────────────
@@ -404,7 +496,7 @@ export const umpireMe = handle("ME", async (req, res) => {
             startTime: e.start_time || null,
             status: e.status || null,
             bannerUrl: e.banner_url || null,
-            matches: counts.get(String(e.id)) || { toScore: 0, done: 0 },
+            matches: counts.get(String(e.id)) || { toScore: 0, done: 0, inProgress: 0 },
         })),
     });
 });

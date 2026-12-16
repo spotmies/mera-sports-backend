@@ -10,7 +10,7 @@ import { fetchCategoryBracketRows, isUuid, resolveMatchCategoryKey } from "../ut
 import { filterRegistrationsForCategory } from "../utils/categoryMatching.js";
 import { getManageableEventIds } from "../middleware/eventAccess.js";
 import { canonicalSlot, loadEntrantAliases } from "../utils/bracketEntrants.js";
-import { saveAssignments } from "../utils/umpireScoring.js";
+import { clearUmpireMarks, saveAssignments } from "../utils/umpireScoring.js";
 import { INACTIVE_STATUS_FILTER } from "../utils/registrationRules.js";
 
 // Backward-compat: legacy schema has round_name NOT NULL. Our v2 is per-category,
@@ -4419,6 +4419,7 @@ export const resetBracketScores = async (req, res) => {
                 .upsert(payload, { onConflict: "bracket_id,bracket_match_id", ignoreDuplicates: false });
             if (upsertError) throw upsertError;
         }
+        await clearUmpireMarks((rows || []).map((r) => r.id));
 
         await invalidateMatchesCache(eventId);
         return res.json({ success: true, bracket: saved, clearedMatches: payload.length, message: "Scores cleared. The draw is kept." });

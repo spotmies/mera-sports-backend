@@ -22,7 +22,7 @@ import { heatsForUmpire, unassignHeats } from "./umpireHeatController.js";
 import { entrantId, revertOutcome } from "../utils/matchOutcome.js";
 import { invalidateMatchesCache } from "../utils/matchesCache.js";
 import {
-    buildContext, categoryLabel, cleanDraft, finalizeRequest, findInBracket, finishedScore, groupRequest, isGroupRow, loadLeagues,
+    buildContext, categoryLabel, cleanDraft, finalizeRequest, findInBracket, finishedScore, flagOwn, groupRequest, isGroupRow, loadLeagues,
     loadMatchContext, logScore, nextMatchHasResult, notForUmpires, resultOf, runHandler, scoreOf, scoreText, scoringOf,
     sideName, sidesOf, umpirePlaysIn,
 } from "../utils/umpireScoring.js";
@@ -300,14 +300,22 @@ export const umpireEventMatches = handle("LIST", async (req, res) => {
         ? await read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").in("id", bracketIds))
         : [];
     const byId = new Map((brackets || []).map((b) => [String(b.id), b]));
-    const matches = (rows || [])
-        .map((row) => viewOf(buildContext(row, byId.get(String(row.bracket_id)) || null, event, leagues)))
+    const items = (rows || []).map((row) => {
+        const ctx = buildContext(row, byId.get(String(row.bracket_id)) || null, event, leagues);
+        const sides = sidesOf(ctx);
+        const players = sides.a && sides.b ? [sides.a, sides.b] : [];
+        const ids = new Set(players.map(entrantId));
+        return { view: viewOf(ctx), entrants: [...players, ...(ctx.league?.rules?.teams || []).filter((t) => ids.has(entrantId(t)))] };
+    });
+    // The list is scored from directly, so it has to know this too.
+    await flagOwn(items, req.umpire.mobile);
+    const matches = items.map((i) => i.view)
         .sort((x, y) =>
             STATUS_ORDER.indexOf(x.status) - STATUS_ORDER.indexOf(y.status)
             || x.category.localeCompare(y.category)
             || x.roundIndex - y.roundIndex
             || x.matchNumber - y.matchNumber);
-    const heats = await heatsForUmpire(req.umpire.id, eventId);
+    const heats = await heatsForUmpire(req.umpire.id, eventId, req.umpire.mobile);
     res.json({ success: true, event: event ? { id: event.id, name: event.name } : null, matches, heats });
 });
 
@@ -399,20 +407,21 @@ export const umpireOutcome = handle("OUTCOME", async (req, res) => {
     res.json({ success: true, match: viewOf({ ...ctx, row }) });
 });
 
-/** Counts per event for the umpire home: still to score / done. */
+/** Counts per event for the umpire dashboard: still to score (in progress among them) and done. */
 export const umpireMatchCounts = async (umpireId) => {
     const heats = await heatsForUmpire(umpireId);
-    const { data, error } = await supabaseAdmin.from("matches").select("event_id, status").eq("umpire_id", umpireId);
+    const { data, error } = await supabaseAdmin.from("matches").select("event_id, status, umpire_draft").eq("umpire_id", umpireId);
     if (error) {
         // Before the migration the column does not exist: no counts, home still works.
         if (error.code === "42703" || error.code === "PGRST204") return new Map();
         throw error;
     }
     const counts = new Map();
-    for (const r of [...(data || []), ...heats.map((h) => ({ event_id: h.eventId, status: h.status === "done" ? "COMPLETED" : "" }))]) {
+    for (const r of [...(data || []), ...heats.map((h) => ({ event_id: h.eventId, status: h.status === "done" ? "COMPLETED" : "", umpire_draft: h.status === "in_progress" }))]) {
         const key = String(r.event_id);
-        if (!counts.has(key)) counts.set(key, { toScore: 0, done: 0 });
+        if (!counts.has(key)) counts.set(key, { toScore: 0, done: 0, inProgress: 0 });
         counts.get(key)[r.status === "COMPLETED" ? "done" : "toScore"]++;
+        if (r.status !== "COMPLETED" && r.umpire_draft) counts.get(key).inProgress++;
     }
     return counts;
 };

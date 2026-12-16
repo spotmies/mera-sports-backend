@@ -6,7 +6,10 @@ import {
     listUmpires,
     removeEventUmpire,
     umpireMe,
+    umpireChangePassword,
     umpirePasswordLogin,
+    umpireProfile,
+    umpireResetPassword,
     umpireSendOtp,
     umpireVerifyOtp,
     updateUmpire,
@@ -49,6 +52,9 @@ const umpireRoutes = express.Router();
 umpireRoutes.post("/auth/login", umpirePasswordLogin);
 umpireRoutes.post("/auth/otp/send", umpireSendOtp);
 umpireRoutes.post("/auth/otp/verify", umpireVerifyOtp);
+umpireRoutes.post("/auth/password/reset", umpireResetPassword);
+umpireRoutes.get("/profile", verifyUmpire, umpireProfile);
+umpireRoutes.post("/password", verifyUmpire, umpireChangePassword);
 umpireRoutes.get("/me", verifyUmpire, umpireMe);
 umpireRoutes.get("/events/:eventId/matches", verifyUmpire, umpireEventMatches);
 umpireRoutes.get("/matches/:matchId", verifyUmpire, umpireMatch);
