@@ -11,7 +11,7 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { normalizeTime, timeToCs } from "../utils/heatTime.js";
-import { categoryLabel, flagOwn, memberNames, playsIn } from "../utils/umpireScoring.js";
+import { umpireCategoryLabel, flagOwn, memberNames, playsIn } from "../utils/umpireScoring.js";
 
 const MARKS = ["DNS", "DNF", "DSQ"];
 const MAX_COURT = 40;
@@ -71,7 +71,7 @@ const heatView = (assignment, league, event) => {
         eventId: event?.id ?? assignment.event_id,
         categoryKey: assignment.category_key,
         heatId: String(heat.id),
-        category: categoryLabel(cat, league.category_label || base),
+        category: umpireCategoryLabel(event, cat, league.category_label || base),
         name: heat.name || `Heat ${heat.heatNumber}`,
         heatNumber: Number(heat.heatNumber) || 0,
         round,
@@ -96,7 +96,7 @@ export const heatsForUmpire = async (umpireId, eventId = null, mobile = null) =>
     if (!rows?.length) return [];
     const eventIds = [...new Set(rows.map((r) => r.event_id))];
     const [events, leagues] = await Promise.all([
-        read(supabaseAdmin.from("events").select("id, categories").in("id", eventIds)),
+        read(supabaseAdmin.from("events").select("id, sports, categories").in("id", eventIds)),
         read(supabaseAdmin.from("leagues").select("event_id, category_id, category_label, participants, rules").in("event_id", eventIds)),
     ]);
     const items = rows
@@ -253,7 +253,7 @@ const myHeat = async (req, res) => {
     }
     const [league, event] = await Promise.all([
         loadRound(eventId, key),
-        read(supabaseAdmin.from("events").select("id, categories").eq("id", eventId).maybeSingle()),
+        read(supabaseAdmin.from("events").select("id, sports, categories").eq("id", eventId).maybeSingle()),
     ]);
     const view = heatView(assignment, league, event);
     if (!view) {

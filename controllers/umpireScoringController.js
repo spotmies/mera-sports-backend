@@ -22,7 +22,7 @@ import { heatsForUmpire, unassignHeats } from "./umpireHeatController.js";
 import { entrantId, revertOutcome } from "../utils/matchOutcome.js";
 import { invalidateMatchesCache } from "../utils/matchesCache.js";
 import {
-    buildContext, categoryLabel, cleanDraft, finalizeRequest, findInBracket, finishedScore, flagOwn, groupRequest, isGroupRow, loadLeagues,
+    buildContext, umpireCategoryLabel, cleanDraft, finalizeRequest, findInBracket, finishedScore, flagOwn, groupRequest, isGroupRow, loadLeagues,
     loadMatchContext, logScore, nextMatchHasResult, notForUmpires, resultOf, runHandler, scoreOf, scoreText, scoringOf,
     sideName, sidesOf, umpirePlaysIn,
 } from "../utils/umpireScoring.js";
@@ -58,6 +58,13 @@ const sideOfWinner = (row, sides) => {
     return null;
 };
 
+/** The sets of a saved result; the Pool tab keeps a one-score match as two totals. */
+const resultSets = (score) => {
+    if (Array.isArray(score?.sets) && score.sets.length) return score.sets;
+    return Number.isFinite(score?.player1) && Number.isFinite(score?.player2) && !score.outcome
+        ? [{ player1: score.player1, player2: score.player2 }] : [];
+};
+
 /** "Group A", and "· Round 2" for a later league round. */
 const groupLabel = (ctx) => {
     const group = ctx.row.player_a?.group || ctx.row.player_b?.group;
@@ -67,6 +74,8 @@ const groupLabel = (ctx) => {
 /** ready | in_progress | waiting | setup | done | unavailable */
 const statusOf = (ctx, scoring, sides) => {
     if (ctx.row.status === "COMPLETED") return "done";
+    // Shown for reference only (see umpireEventMatches): the player goes through unplayed.
+    if (ctx.row.status === "BYE") return "bye";
     if (notForUmpires(ctx)) return "unavailable";
     if (!sides.a || !sides.b) return "waiting";
     if (scoring.kind === "sets" && !scoring.configured) return "setup";
@@ -74,7 +83,7 @@ const statusOf = (ctx, scoring, sides) => {
     return "ready";
 };
 
-const STATUS_ORDER = ["in_progress", "ready", "waiting", "setup", "unavailable", "done"];
+const STATUS_ORDER = ["in_progress", "ready", "waiting", "setup", "unavailable", "done", "bye"];
 
 const viewOf = (ctx) => {
     const { row, event, cat, round, rounds } = ctx;
@@ -87,7 +96,7 @@ const viewOf = (ctx) => {
         eventId: event?.id ?? row.event_id,
         eventName: event?.name || "",
         kind: ctx.kind,
-        category: categoryLabel(cat, ctx.league?.category_label || String(row.category_id || "")),
+        category: umpireCategoryLabel(event, cat, ctx.league?.category_label || String(row.category_id || "")),
         round: ctx.kind === "group" ? groupLabel(ctx) : row.round_name,
         roundIndex: ctx.kind === "group" ? ctx.groupRound : Math.max(0, rounds.indexOf(round)),
         matchNumber: (Number.isInteger(row.match_index) ? row.match_index : 0) + 1,
@@ -103,7 +112,7 @@ const viewOf = (ctx) => {
         unavailableReason: status === "unavailable" ? notForUmpires(ctx) : null,
         draft: row.umpire_draft || null,
         result: row.status === "COMPLETED"
-            ? { sets: Array.isArray(row.score?.sets) ? row.score.sets : [], text: scoreText(row.score), winner: sideOfWinner(row, sides), outcome }
+            ? { sets: resultSets(row.score), text: scoreText(row.score), winner: sideOfWinner(row, sides), outcome }
             : null,
         submittedAt: row.umpire_submitted_at || null,
         updatedAt: row.updated_at,
@@ -290,10 +299,19 @@ export const umpireEventMatches = handle("LIST", async (req, res) => {
     if (eventId == null) return refuse(res, 404, "Event not found.");
     if (!(await onPanel(eventId, req.umpire.id))) return refuse(res, 403, "You are not on this event's umpire list.", "NOT_ON_EVENT");
 
-    const [rows, event] = await Promise.all([
+    const [mine, event] = await Promise.all([
         read(supabaseAdmin.from("matches").select("*").eq("event_id", String(eventId)).eq("umpire_id", req.umpire.id)),
-        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories").eq("id", eventId).maybeSingle()),
+        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories, event_format_type").eq("id", eventId).maybeSingle()),
     ]);
+    // The byes of the draw rounds this umpire works in, so the round reads as the
+    // admin's draw does. Never given to an umpire; nothing to score.
+    const roundsOfMine = new Set((mine || []).filter((r) => r.bracket_id && !isGroupRow(r)).map((r) => `${r.bracket_id}|${r.round_name}`));
+    const byeBrackets = [...new Set((mine || []).filter((r) => r.bracket_id && !isGroupRow(r)).map((r) => String(r.bracket_id)))];
+    const byes = byeBrackets.length
+        ? (await read(supabaseAdmin.from("matches").select("*").eq("event_id", String(eventId)).eq("status", "BYE").in("bracket_id", byeBrackets)) || [])
+            .filter((r) => !r.umpire_id && roundsOfMine.has(`${r.bracket_id}|${r.round_name}`))
+        : [];
+    const rows = [...(mine || []), ...byes];
     const leagues = (rows || []).some(isGroupRow) ? await loadLeagues(eventId) : [];
     const bracketIds = [...new Set((rows || []).map((r) => r.bracket_id).filter(Boolean))];
     const brackets = bracketIds.length
@@ -407,6 +425,44 @@ export const umpireOutcome = handle("OUTCOME", async (req, res) => {
     res.json({ success: true, match: viewOf({ ...ctx, row }) });
 });
 
+/**
+ * For the umpire dashboard: the last results this umpire submitted, and when
+ * each result of the last 8 days was submitted (the screen counts them per day
+ * in the device's own time zone). Heats are not included.
+ */
+export const umpireRecentResults = async (umpireId) => {
+    const since = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const [recent, week] = await Promise.all([
+        supabaseAdmin.from("matches").select("id, event_id, round_name, match_index, player_a, player_b, score, winner, umpire_submitted_at")
+            .eq("umpire_id", umpireId).not("umpire_submitted_at", "is", null).order("umpire_submitted_at", { ascending: false }).limit(5),
+        supabaseAdmin.from("matches").select("umpire_submitted_at")
+            .eq("umpire_id", umpireId).gte("umpire_submitted_at", since),
+    ]);
+    // Before the migration the column does not exist: the dashboard still works.
+    if (recent.error || week.error) return { recent: [], scoredAt: [] };
+    const winnerName = (row) => {
+        const w = entrantId(row.winner);
+        if (!w) return null;
+        if (w === entrantId(row.player_a)) return sideName(row.player_a) || null;
+        if (w === entrantId(row.player_b)) return sideName(row.player_b) || null;
+        return null;
+    };
+    return {
+        recent: (recent.data || []).map((row) => ({
+            id: row.id,
+            eventId: row.event_id,
+            round: isGroupRow(row) ? "Group match" : row.round_name,
+            matchNumber: (Number.isInteger(row.match_index) ? row.match_index : 0) + 1,
+            a: sideName(row.player_a) || "Player A",
+            b: sideName(row.player_b) || "Player B",
+            score: scoreText(row.score) || "",
+            winner: winnerName(row),
+            submittedAt: row.umpire_submitted_at,
+        })),
+        scoredAt: (week.data || []).map((r) => r.umpire_submitted_at),
+    };
+};
+
 /** Counts per event for the umpire dashboard: still to score (in progress among them) and done. */
 export const umpireMatchCounts = async (umpireId) => {
     const heats = await heatsForUmpire(umpireId);
@@ -516,7 +572,7 @@ export const assignMatchesUmpire = handle("ASSIGN MANY", async (req, res) => {
     if ((rows || []).some((r) => String(r.event_id) !== String(eventId))) return refuse(res, 400, "Some of these matches belong to another event.");
 
     const [event, brackets] = await Promise.all([
-        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories").eq("id", eventId).maybeSingle()),
+        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories, event_format_type").eq("id", eventId).maybeSingle()),
         read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").in("id", [...new Set(rows.map((r) => r.bracket_id).filter(Boolean))])),
     ]);
     const byId = new Map((brackets || []).map((b) => [String(b.id), b]));

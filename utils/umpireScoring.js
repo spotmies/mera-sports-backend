@@ -41,6 +41,20 @@ export const categoryLabel = (cat, fallback = "") => {
     return [cat.category || cat.name, cat.gender, cat.matchType || cat.match_type].filter(Boolean).join(" · ") || fallback;
 };
 
+/**
+ * The category as umpires see it. In a multi-sport event the sport comes first
+ * ("Marathon · All · Mixed · Singles"): two sports may have a category of the same
+ * name, and the umpire screens group matches by this label.
+ */
+export const umpireCategoryLabel = (event, cat, fallback = "") => {
+    const label = categoryLabel(cat, fallback);
+    const sports = Array.isArray(event?.sports) ? event.sports : [];
+    if (sports.length < 2 || !cat) return label;
+    const stored = sports.find((s) => s?.key && s.key === cat.sportKey);
+    const sport = String(cat.sportName || stored?.sport || stored?.name || "").trim().replace(/\b\w/g, (c) => c.toUpperCase());
+    return sport ? `${sport} · ${label}` : label;
+};
+
 export const sideName = (p) => {
     if (!p || typeof p !== "object") return "";
     if (p.name) return String(p.name);
@@ -84,7 +98,7 @@ export const loadMatchContext = async (matchId) => {
         row.bracket_id
             ? read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").eq("id", row.bracket_id).maybeSingle())
             : null,
-        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories").eq("id", row.event_id).maybeSingle()),
+        read(supabaseAdmin.from("events").select("id, name, sport, sports, categories, event_format_type").eq("id", row.event_id).maybeSingle()),
         isGroupRow(row) ? loadLeagues(row.event_id) : null,
     ]);
     return buildContext(row, bracket, event, leagues);
@@ -145,11 +159,37 @@ export const memberNames = (p) => (Array.isArray(p?.members) ? p.members : Array
     .map((n) => String(n || "").trim())
     .filter(Boolean);
 
+/** The admin screens' rule for which events run their group matches on the Pool tab. */
+const LEGACY_POOL_SPORTS = ["football", "soccer", "hockey", "basketball", "volleyball"];
+export const isPoolGroup = (ctx) => {
+    if (ctx.kind !== "group") return false;
+    const sports = Array.isArray(ctx.event?.sports) ? ctx.event.sports : [];
+    if (sports.length > 1) return sports.find((s) => s?.key === ctx.cat?.sportKey)?.format === "pool";
+    const format = ctx.event?.event_format_type;
+    if (format === null || format === undefined) return LEGACY_POOL_SPORTS.includes(lower(ctx.event?.sport));
+    return format === "pool";
+};
+
+/** A side's players as saved with the pool (captain first); [] when it has no team list. */
+const poolRoster = (ctx, side) => {
+    const entry = (ctx.league?.participants || []).find((p) => String(p?.id) === String(entrantId(side)));
+    const names = [entry?.captain, ...memberNames(entry)].map((n) => String(n || "").trim()).filter(Boolean);
+    return names.filter((n, i) => names.findIndex((x) => lower(x) === lower(n)) === i); // first spelling wins, as on the Pool tab
+};
+
+const goalLabel = (sport) => (sport.includes("basketball") ? "points" : "goals");
+
 /**
  * Where the admin screen asks who scored, the umpire is asked too: team
- * knockouts made from pools (one score), and volleyball teams (every set).
+ * knockouts made from pools (one score), volleyball teams (every set), and
+ * pool group matches for each side that has a team list.
  */
 const goalsOf = (ctx, selectedSets) => {
+    if (isPoolGroup(ctx)) {
+        const sides = sidesOf(ctx);
+        const a = poolRoster(ctx, sides.a), b = poolRoster(ctx, sides.b);
+        return a.length || b.length ? { label: goalLabel(sportText(ctx)), a, b } : null;
+    }
     if (ctx.kind !== "knockout") return null;
     const sport = sportText(ctx);
     const volleyball = sport.includes("volleyball");
@@ -161,7 +201,7 @@ const goalsOf = (ctx, selectedSets) => {
     const swapped = entrantId(ctx.row.player_a) && entrantId(a) !== entrantId(ctx.row.player_a) && entrantId(b) === entrantId(ctx.row.player_a);
     const sideA = [...new Set(memberNames(swapped ? b : a))], sideB = [...new Set(memberNames(swapped ? a : b))];
     if (!sideA.length || !sideB.length) return null;
-    return { label: sport.includes("basketball") ? "points" : "goals", a: sideA, b: sideB };
+    return { label: goalLabel(sport), a: sideA, b: sideB };
 };
 
 /** How this match is scored: chess (winner only) or sets, and the set-up. */
@@ -176,7 +216,12 @@ export const scoringOf = (ctx) => {
     if (ctx.kind === "group") {
         if (!ctx.league) return { kind: "sets", configured: false, allowDraw };
         const n = Number(ctx.league.rules?.setsPerMatch);
-        return set(Number.isInteger(n) && n > 0 ? n : 1, ctx.league.rules?.winnerMode);
+        const perMatch = Number.isInteger(n) && n > 0 ? n : 1;
+        // A pool match is one score each; only volleyball pools are played in sets.
+        const pool = isPoolGroup(ctx);
+        const scoring = pool && !sportText(ctx).includes("volleyball") ? set(1, "set_based") : set(perMatch, ctx.league.rules?.winnerMode);
+        const goals = pool ? goalsOf(ctx, scoring.selectedSets) : null;
+        return goals ? { ...scoring, goals } : scoring;
     }
     const cfg = ctx.round?.setsConfig || null;
     const selectedSets = Number(cfg?.selectedSets);
@@ -250,6 +295,7 @@ export const finishedScore = (scoring, input) => {
             for (const [side, field, total, members] of [
                 ["home", "homePlayerGoals", a, scoring.goals.a], ["away", "awayPlayerGoals", b, scoring.goals.b],
             ]) {
+                if (!members.length) continue; // a side with no team list: nothing to share out
                 const map = goalMap(raw[i]?.[field], members);
                 const given = map ? Object.values(map).reduce((x, y) => x + y, 0) : -1;
                 if (given !== total) {
@@ -455,10 +501,32 @@ export const finalizeRequest = (ctx, scoring, score) => ({
 });
 
 /** The request the admin's League screen sends to finish one group match. */
+/**
+ * The same result the way the Pool tab stores it: each side's total, and who
+ * scored as { name: n }. A side with no team list is its own scorer there.
+ */
+const poolScore = (ctx, score) => {
+    const sides = sidesOf(ctx);
+    const totals = [0, 0], goals = [{}, {}];
+    for (const set of score.sets || []) {
+        [set.player1, set.player2].forEach((n, i) => { totals[i] += Number(n) || 0; });
+    }
+    [["homePlayerGoals", sides.a], ["awayPlayerGoals", sides.b]].forEach(([field, side], i) => {
+        for (const entry of score[field] || []) goals[i][entry.playerName] = entry.goals;
+        const roster = poolRoster(ctx, side);
+        for (const name of roster) goals[i][name] = goals[i][name] || 0;
+        if (!roster.length) goals[i][sideName(side)] = totals[i];
+    });
+    return {
+        sets: score.sets, player1: totals[0], player2: totals[1],
+        homePlayerGoals: goals[0], awayPlayerGoals: goals[1], playerGoals: { home: goals[0], away: goals[1] },
+    };
+};
+
 export const groupRequest = (ctx, scoring, score) => ({
     params: { matchId: ctx.row.id },
     body: {
-        score: { ...score, winnerMode: scoring.winnerMode },
+        score: { ...(isPoolGroup(ctx) && scoring.kind !== "chess" ? poolScore(ctx, score) : score), winnerMode: scoring.winnerMode },
         status: "COMPLETED",
         winnerMode: scoring.winnerMode,
         setsPerMatch: scoring.selectedSets,

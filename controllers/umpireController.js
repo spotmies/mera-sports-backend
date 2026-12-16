@@ -16,7 +16,7 @@ import bcrypt from "bcryptjs";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { getManageableEventIds } from "../middleware/eventAccess.js";
 import { invalidateUmpireAuthCache, signUmpireToken } from "../middleware/umpireAuth.js";
-import { umpireMatchCounts, unassignUnfinished } from "./umpireScoringController.js";
+import { umpireMatchCounts, umpireRecentResults, unassignUnfinished } from "./umpireScoringController.js";
 import { mobileOtpSessionMatches, sendMobileOtp, verifyMobileOtp } from "../services/otpService.js";
 import { attemptWait, clearAttempts, takeAttempt, waitText } from "../utils/attemptLimit.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
@@ -471,18 +471,23 @@ export const umpireMe = handle("ME", async (req, res) => {
     const umpire = await read(supabaseAdmin.from("umpires").select("id, name, mobile, email").eq("id", req.umpire.id).maybeSingle());
     if (!umpire) return refuse(res, 401, "Please sign in", "UMPIRE_SIGN_IN");
 
-    const [panel, counts] = await Promise.all([
+    const [panel, counts, results] = await Promise.all([
         read(supabaseAdmin.from("event_umpires").select("event_id").eq("umpire_id", umpire.id)).then((r) => r || []),
         umpireMatchCounts(umpire.id),
+        umpireRecentResults(umpire.id),
     ]);
     const eventIds = panel.map((p) => p.event_id);
     const events = eventIds.length === 0 ? [] : await read(
         supabaseAdmin.from("events").select(EVENT_FIELDS).in("id", eventIds).order("start_date", { ascending: false })
     ) || [];
 
+    const eventName = new Map(events.map((e) => [String(e.id), e.name]));
     res.json({
         success: true,
         umpire,
+        // Only results from events the umpire is still on.
+        recent: results.recent.filter((r) => eventName.has(String(r.eventId))).map((r) => ({ ...r, eventName: eventName.get(String(r.eventId)) })),
+        scoredAt: results.scoredAt,
         events: events.map((e) => ({
             id: e.id,
             publicId: e.public_id,
