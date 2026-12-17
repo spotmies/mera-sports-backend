@@ -11,11 +11,29 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { cancelEntry, tellPlayerOnWhatsApp } from "../utils/entryCancel.js";
 import { invalidateDashboardCache } from "../utils/dashboardCache.js";
+import { emitSeatsChange, emitUserEntriesChange } from "../services/realtimeService.js";
 import { hasRefunds } from "../utils/entryRefunds.js";
 import { assertCanReplace } from "../utils/registrationReplace.js";
 import { badRequestBody } from "../utils/registrationRules.js";
 import { assertRulesAccepted, recordRulesAcceptance, rulesToAccept } from "../utils/rulesAcceptance.js";
 import { findPlayer, replaceInTeam, replaceSingles } from "./registrationChangeController.js";
+
+/**
+ * Every step of a request (asked, accepted, declined, withdrawn, approved,
+ * rejected) changes what someone is looking at: the player who asked, the player
+ * asked, and the organiser's event page. Clear their cached dashboards, then ping
+ * them, so all three screens update at once. Never fails the step itself.
+ */
+const liveChange = async (eventId, ...userIds) => {
+    try {
+        const users = [...new Set(userIds.filter(Boolean).map(String))];
+        await Promise.allSettled(users.map((id) => invalidateDashboardCache(id)));
+        users.forEach(emitUserEntriesChange);
+        emitSeatsChange(eventId);
+    } catch (err) {
+        console.warn("Live update skipped:", err?.message || err);
+    }
+};
 
 export const nameOf = (u) => `${u?.first_name || ""} ${u?.last_name || ""}`.trim() || "A player";
 
@@ -80,8 +98,9 @@ export const createRequest = async ({ req, reg, event, team, kind, approver, lab
         throw error;
     }
 
-    // A refusal shown on the player's entry no longer applies.
-    await invalidateDashboardCache(req.user.id);
+    // A refusal shown on the player's entry no longer applies. The player asked
+    // hears it too, and the organiser's list gets the request when it goes to them.
+    await liveChange(reg.event_id, req.user.id, newUser?.id);
 
     const eventName = event.name || "an event";
     if (approver === "partner") {
@@ -204,6 +223,9 @@ const settle = async (req, res, request, what) => {
         await reopen(request);
         return res.status(answer.status).json(answer.body);
     }
+    // The change itself pings the players it touches; this also covers the one who
+    // asked, the one asked, and the organiser's event page and request list.
+    await liveChange(request.event_id, request.requested_by, request.new_player_id, request.old_player_id);
     return res.json({ success: true, kind: request.kind });
 };
 
@@ -240,6 +262,7 @@ const passToAdmin = async (req, res, request) => {
     if (moveError) throw moveError;
     if (!moved || moved.length === 0) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
 
+    await liveChange(request.event_id, request.requested_by, request.new_player_id);
     const eventName = event.name || "an event";
     await Promise.allSettled([
         tellRequester(request, "Your request was accepted",
@@ -323,7 +346,7 @@ export const declineRequest = async (req, res) => {
         const request = await loadPending(req, res, askedOfMe(req));
         if (!request) return;
         if (!(await close(request, "declined", req.user.id))) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
-        await invalidateDashboardCache(request.requested_by);
+        await liveChange(request.event_id, request.requested_by, request.new_player_id);
         await tellRequester(request, "Your request was declined",
             isSinglesOffer(request)
                 ? `${request.new_player_name} declined your entry: ${describe(request)}. Your entry is unchanged.`
@@ -339,6 +362,7 @@ export const withdrawRequest = async (req, res) => {
         const request = await loadPending(req, res, (r) => String(r.requested_by) === String(req.user.id));
         if (!request) return;
         if (!(await close(request, "withdrawn", req.user.id))) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
+        await liveChange(request.event_id, request.requested_by, request.new_player_id);
         res.json({ success: true });
     } catch (err) {
         fail(res, err, "WITHDRAW REQUEST");
@@ -381,7 +405,7 @@ export const rejectRequest = async (req, res) => {
         if (!request) return;
         const note = String(req.body?.note || "").trim().slice(0, 500) || null;
         if (!(await close(request, "declined", req.user.id, note))) return refuse(res, 409, "ALREADY_DECIDED", "This request was already answered.");
-        await invalidateDashboardCache(request.requested_by);
+        await liveChange(request.event_id, request.requested_by, request.new_player_id);
         await tellRequester(request, "Your request was not approved",
             `The organiser did not approve your ${request.kind === "cancel" ? "cancellation" : "replacement"} request: ${describe(request)}.${note ? ` Note: ${note}` : ""} Your entry is unchanged.`, "warning");
         if (request.kind === "cancel") {
