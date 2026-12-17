@@ -312,12 +312,29 @@ export const updateInstituteProfile = async (req, res) => {
     }
 };
 
+// Imports running on this server, by account. A double click, or a retry after
+// a timeout on a big sheet, would otherwise start a second run while the first
+// is still writing: the approval ticket is only removed at the end and the
+// "already registered" list was read before either run began, so every player
+// was created twice.
+const importsRunning = new Set();
+
+// Only an approved account may ask for, or finish, an import: a rejected one
+// keeps its login token for weeks.
+const accountIsApproved = async (accountId) => {
+    const { data, error } = await supabaseAdmin.from("users").select("role, verification").eq("id", accountId).maybeSingle();
+    if (error) throw error;
+    return Boolean(data && data.role === "institutehead" && data.verification === "verified");
+};
+const NOT_APPROVED = { success: false, code: "ACCOUNT_NOT_APPROVED", message: "Your account is not approved." };
+
 // 2. POST /api/institute/request-bulk-approval
 export const requestBulkApproval = async (req, res) => {
     try {
         const { id: institute_id } = req.user;
         const { student_count } = req.body;
 
+        if (!(await accountIsApproved(institute_id))) return res.status(403).json(NOT_APPROVED);
         if (!student_count || student_count <= 0) {
             return res.status(400).json({ success: false, message: "Valid student_count is required." });
         }
@@ -432,6 +449,7 @@ export const getApprovalStatus = async (req, res) => {
 
 // 3. POST /api/institute/bulk-import-finalize
 export const finalizeBulkImport = async (req, res) => {
+    let runningFor = null;
     try {
         const { id: institute_id } = req.user;
         const { excelBase64 } = req.body;
@@ -439,6 +457,16 @@ export const finalizeBulkImport = async (req, res) => {
         if (!excelBase64) {
             return res.status(400).json({ success: false, message: "No excel file provided for import." });
         }
+        if (!(await accountIsApproved(institute_id))) return res.status(403).json(NOT_APPROVED);
+        if (importsRunning.has(institute_id)) {
+            return res.status(409).json({
+                success: false,
+                code: "IMPORT_IN_PROGRESS",
+                message: "Your import is already running. Please wait for it to finish before trying again."
+            });
+        }
+        importsRunning.add(institute_id);
+        runningFor = institute_id;
 
         // CRITICAL SECURITY CHECK: Verify if this institute is approved
         const { data: approval, error: checkError } = await supabaseAdmin
@@ -845,5 +873,7 @@ export const finalizeBulkImport = async (req, res) => {
     } catch (err) {
         console.error("FINALIZE BULK IMPORT ERROR:", err);
         return res.status(500).json({ success: false, message: "Failed to finalize bulk import: " + err.message });
+    } finally {
+        if (runningFor) importsRunning.delete(runningFor);
     }
 };

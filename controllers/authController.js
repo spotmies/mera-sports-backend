@@ -4,8 +4,8 @@ import jwt from "jsonwebtoken";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { calculateAge, resolveAge } from "../utils/age.js";
 import { INDIAN_MOBILE_MESSAGE, cleanMobileDigits, normalizeIndianMobile } from "../utils/phone.js";
-import { getFamilyUsers, STORED_RELATION } from "../utils/family.js";
-import { clearAttempts, takeAttempt } from "../utils/attemptLimit.js";
+import { FAMILY_LIMIT_MESSAGE, getFamilyUsers, MAX_FAMILY_MEMBERS, STORED_RELATION } from "../utils/family.js";
+import { attemptWait, clearAttempts, takeAttempt, waitText } from "../utils/attemptLimit.js";
 import { firstPassword, validDob } from "../utils/dobPassword.js";
 import { createNotification } from "../services/notificationService.js";
 import {
@@ -87,6 +87,10 @@ export const sendForgotPasswordOtp = async (req, res) => {
                 }
             }
 
+            // The same count as every other WhatsApp OTP for this number.
+            if (!(await takeAttempt(`otp-send:${bareMobile}`, OTP_MAX_SENDS, OTP_WINDOW_SECONDS))) {
+                return res.status(429).json({ success: false, message: "Too many OTP requests for this number. Please try again in 10 minutes." });
+            }
             const result = await sendMobileOtp(value);
             return res.json({ success: true, sessionId: result.sessionId, message: "OTP sent to your registered WhatsApp number" });
         }
@@ -98,6 +102,9 @@ export const sendForgotPasswordOtp = async (req, res) => {
                 return res.status(404).json({ success: false, message: "No account is registered with this email." });
             }
 
+            if (!(await takeAttempt(`otp-send:${email.toLowerCase()}`, OTP_MAX_SENDS, OTP_WINDOW_SECONDS))) {
+                return res.status(429).json({ success: false, message: "Too many OTP requests for this email. Please try again in 10 minutes." });
+            }
             await sendEmailOtp(email);
             return res.json({ success: true, message: "OTP sent to your registered email" });
         }
@@ -124,18 +131,29 @@ export const verifyForgotPasswordOtp = async (req, res) => {
         }
 
         let verified = false;
+        let tryKey;
         if (method === 'mobile') {
             if (!sessionId) return res.status(400).json({ message: "Missing session. Please resend the OTP." });
-            verified = await verifyMobileOtp(sessionId, otp);
+            // The code must have been sent to THIS number. Without it, a code
+            // sent to your own number could be used to reset someone else's.
+            if (!mobileOtpSessionMatches(sessionId, value)) {
+                return res.status(400).json({ success: false, message: "This OTP was not sent to that mobile number. Please request a new OTP." });
+            }
+            tryKey = `otp-try:${normalizeIndianMobile(value) || bareMobileOf(value)}`;
         } else if (method === 'email') {
-            verified = await verifyEmailOtp(value, otp);
+            tryKey = `otp-try:${String(value).trim().toLowerCase()}`;
         } else {
             return res.status(400).json({ message: "Invalid method" });
         }
+        if (!(await takeAttempt(tryKey, OTP_MAX_TRIES, OTP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, message: "Too many wrong attempts. Please try again in 10 minutes." });
+        }
+        verified = method === 'mobile' ? await verifyMobileOtp(sessionId, otp) : await verifyEmailOtp(value, otp);
 
         if (!verified) {
             return res.status(400).json({ success: false, message: "Invalid OTP or session expired" });
         }
+        await clearAttempts(tryKey);
 
         // A mobile number can belong to several accounts (a parent and their
         // children). The OTP only proves control of the number, so the person
@@ -239,6 +257,9 @@ export const sendInstituteForgotPasswordOtp = async (req, res) => {
             });
         }
 
+        if (!(await takeAttempt(`otp-send:${email.toLowerCase()}`, OTP_MAX_SENDS, OTP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, message: "Too many OTP requests for this email. Please try again in 10 minutes." });
+        }
         await sendEmailOtp(email);
         res.json({ success: true, message: "OTP sent to your registered email" });
 
@@ -448,6 +469,10 @@ export const sendRegistrationOtp = async (req, res) => {
             return res.status(400).json({ message: "Invalid email address format" });
         }
 
+        if (!(await takeAttempt(`otp-send:${email.trim().toLowerCase()}`, OTP_MAX_SENDS, OTP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, message: "Too many OTP requests for this email. Please try again in 10 minutes." });
+        }
+
         await sendEmailOtp(email);
         res.json({ success: true, message: "OTP sent to email" });
 
@@ -462,9 +487,14 @@ export const verifyRegistrationOtp = async (req, res) => {
         const { email, otp } = req.body;
         if (!email || !otp) return res.status(400).json({ message: "Email and OTP are required" });
 
+        const tryKey = `otp-try:${String(email).trim().toLowerCase()}`;
+        if (!(await takeAttempt(tryKey, OTP_MAX_TRIES, OTP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, message: "Too many wrong attempts. Please try again in 10 minutes." });
+        }
         const verified = await verifyEmailOtp(email, otp);
 
         if (verified) {
+            await clearAttempts(tryKey);
             // Proof for register-player: this email was verified, so the form's
             // "OTP done" is no longer taken on the page's word.
             const emailVerificationToken = jwt.sign(
@@ -486,6 +516,10 @@ export const sendMobileRegistrationOtp = async (req, res) => {
     try {
         const mobile = normalizeIndianMobile(req.body.mobile);
         if (!mobile) return res.status(400).json({ success: false, message: INDIAN_MOBILE_MESSAGE });
+        // The same count as the pop-up sign-in, so the two cannot be used to double it.
+        if (!(await takeAttempt(`otp-send:${mobile}`, OTP_MAX_SENDS, OTP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, message: "Too many OTP requests for this number. Please try again in 10 minutes." });
+        }
         const result = await sendMobileOtp(mobile);
         res.json({ success: true, sessionId: result.sessionId, message: "OTP sent to mobile" });
     } catch (err) {
@@ -502,9 +536,14 @@ export const verifyMobileRegistrationOtp = async (req, res) => {
         if (!mobileOtpSessionMatches(sessionId, mobile)) {
             return res.status(400).json({ success: false, message: "This OTP was not sent to that mobile number. Please request a new OTP." });
         }
+        const tryKey = `otp-try:${normalizeIndianMobile(mobile) || bareMobileOf(mobile)}`;
+        if (!(await takeAttempt(tryKey, OTP_MAX_TRIES, OTP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, message: "Too many wrong attempts. Please try again in 10 minutes." });
+        }
         const verified = await verifyMobileOtp(sessionId, otp);
 
         if (verified) {
+            await clearAttempts(tryKey);
             // Proof for register-player, which requires it to join a number that
             // is already in use.
             const mobileVerificationToken = jwt.sign(
@@ -701,6 +740,9 @@ const joinMobileFamily = async (newcomer, onNumber) => {
 
 /* ================= REGISTER PLAYER ================= */
 
+// A known refusal raised inside the number's lock, answered once it is released.
+const halt = (status, body) => Object.assign(new Error("refused"), { halt: true, status, body });
+
 export const registerPlayer = async (req, res) => {
     try {
         const {
@@ -772,125 +814,142 @@ export const registerPlayer = async (req, res) => {
             return res.status(500).json({ message: "Failed to secure password. Please try again." });
         }
 
-        // 3. Duplicate Check (email/aadhaar are unique; a mobile already in use
-        //    can be joined — any age — with a WhatsApp OTP, and makes family)
-        //    Built as a list so an absent email doesn't emit `email.eq.` — an
-        //    empty operand makes PostgREST reject the whole filter, which would
-        //    skip duplicate detection entirely for every email-less minor.
-        const duplicateFilters = [`mobile.eq.${mobile}`];
-        if (normalizedEmail) duplicateFilters.push(`email.eq.${normalizedEmail}`);
-        if (aadhaar) duplicateFilters.push(`aadhaar.eq.${aadhaar}`);
-
-        const { data: duplicates } = await supabaseAdmin
-            .from("users")
-            .select("id, player_id, name, first_name, last_name, mobile, email, aadhaar, age, dob, role, created_at")
-            .or(duplicateFilters.join(','));
-
-        // Accounts already on this number; the new account joins their family (6b).
-        let mobileMatches = [];
-
-        if (duplicates && duplicates.length > 0) {
-            // Email and aadhaar are always unique
-            const emailDup = normalizedEmail ? duplicates.find(u => u.email === normalizedEmail) : null;
-            const aadhaarDup = aadhaar ? duplicates.find(u => u.aadhaar === aadhaar) : null;
-            if (emailDup || aadhaarDup) {
-                return res.status(400).json({ message: "User with this Email or Aadhaar already exists." });
-            }
-
-            // Mobile already in use: no age limit, but the WhatsApp OTP to that
-            // number is mandatory — it is what proves the family let them in.
-            mobileMatches = duplicates.filter(u => u.mobile === mobile && u.role === 'player');
-            if (mobileMatches.length > 0 && !hasVerifiedMobile(req.body.mobileVerificationToken, mobile)) {
-                return res.status(403).json({
-                    code: "MOBILE_OTP_REQUIRED",
-                    message: "This mobile number is already registered. Verify it with the WhatsApp OTP to join that family.",
-                });
-            }
-
-            // Asked only after the OTP: the number belongs to this person now, so they
-            // may hear who is on it. The same name on the same number is the same player.
-            const sameName = mobileMatches.find(u => samePlayerKey(u.mobile, nameOfPlayer(u)) === samePlayerKey(mobile, `${firstName} ${lastName}`));
-            if (sameName) {
-                return res.status(409).json({
-                    code: "PLAYER_ALREADY_REGISTERED",
-                    message: alreadyRegisteredMessage(`${firstName} ${lastName}`, sameName),
-                });
-            }
-        }
-
-        // 4. Upload Image (Using Unified Helper)
-        let photoUrl = await uploadBase64(photos, 'player-photos', 'profiles');
-
-        // 5. Generate Player ID
-        let newPlayerId;
+        // The same-name check and the insert run one request at a time per
+        // number (as Add Family Member and the pop-up sign-up already do): a
+        // double tap used to pass the check twice and create the player twice.
+        let user;
         try {
-            newPlayerId = await getNextPlayerId();
-        } catch (idError) {
-            console.error("Player ID Generation Error:", idError);
-            throw new Error("Failed to generate Player ID.");
-        }
+            user = await withMobileLock(mobile, async () => {
+                // 3. Duplicate Check (email/aadhaar are unique; a mobile already in use
+                //    can be joined — any age — with a WhatsApp OTP, and makes family)
+                //    Built as a list so an absent email doesn't emit `email.eq.` — an
+                //    empty operand makes PostgREST reject the whole filter, which would
+                //    skip duplicate detection entirely for every email-less minor.
+                const duplicateFilters = [`mobile.eq.${mobile}`];
+                if (normalizedEmail) duplicateFilters.push(`email.eq.${normalizedEmail}`);
+                if (aadhaar) duplicateFilters.push(`aadhaar.eq.${aadhaar}`);
 
-        // 6. Insert into USERS table
-        const newUserId = crypto.randomUUID();
-        const { data: user, error } = await supabaseAdmin
-            .from("users")
-            .insert({
-                id: newUserId,
-                player_id: newPlayerId,
-                first_name: firstName,
-                last_name: lastName,
-                name: `${firstName} ${lastName}`.trim(),
-                email: normalizedEmail,
-                mobile,
-                dob,
-                age,
-                apartment,
-                street,
-                city,
-                state,
-                country,
-                pincode,
-                aadhaar,
-                photos: photoUrl,
-                password: password,
-                role: 'player',
-                // The proof above passed.
-                verification: 'verified',
-                gender: normalizedGender,
-                // Only sent when filled in, so a database that has not yet run
-                // add_flat_building_wing_and_tshirt_size.sql keeps registering
-                // players who leave these optional fields blank.
-                ...(cleanFlatBuildingWing(flatBuildingWing)
-                    ? { flat_building_wing: cleanFlatBuildingWing(flatBuildingWing) }
-                    : {}),
-                ...(cleanTshirtSize(tshirtSize)
-                    ? { tshirt_size: cleanTshirtSize(tshirtSize) }
-                    : {})
-            })
-            .select()
-            .maybeSingle();
+                const { data: duplicates } = await supabaseAdmin
+                    .from("users")
+                    .select("id, player_id, name, first_name, last_name, mobile, email, aadhaar, age, dob, role, created_at")
+                    .or(duplicateFilters.join(','));
 
-        if (error) throw error;
+                // Accounts already on this number; the new account joins their family (6b).
+                let mobileMatches = [];
 
-        // 6b. Sharing a number makes family. The account is already created, so
-        //     a failure here is logged rather than failing the registration.
-        if (mobileMatches.length > 0) {
-            try {
-                // One join per number at a time, reading the number's accounts
-                // inside the lock: two people signing up on it at once must not
-                // each see a stale list and build two families.
-                await withMobileLock(mobile, async () => {
-                    const { data: onNumber, error: onNumberError } = await supabaseAdmin
-                        .from("users")
-                        .select("id, age, dob, role, created_at")
-                        .eq("mobile", mobile)
-                        .eq("role", "player");
-                    if (onNumberError) throw onNumberError;
-                    await joinMobileFamily(user, onNumber || []);
-                });
-            } catch (relationError) {
-                console.error("AUTO FAMILY RELATION ERROR:", relationError);
-            }
+                if (duplicates && duplicates.length > 0) {
+                    // Email and aadhaar are always unique
+                    const emailDup = normalizedEmail ? duplicates.find(u => u.email === normalizedEmail) : null;
+                    const aadhaarDup = aadhaar ? duplicates.find(u => u.aadhaar === aadhaar) : null;
+                    if (emailDup || aadhaarDup) {
+                        throw halt(400, { message: "User with this Email or Aadhaar already exists." });
+                    }
+
+                    // Mobile already in use: no age limit, but the WhatsApp OTP to that
+                    // number is mandatory — it is what proves the family let them in.
+                    mobileMatches = duplicates.filter(u => u.mobile === mobile && u.role === 'player');
+                    if (mobileMatches.length > 0 && !hasVerifiedMobile(req.body.mobileVerificationToken, mobile)) {
+                        throw halt(403, {
+                            code: "MOBILE_OTP_REQUIRED",
+                            message: "This mobile number is already registered. Verify it with the WhatsApp OTP to join that family.",
+                        });
+                    }
+
+                    // Asked only after the OTP: the number belongs to this person now, so they
+                    // may hear who is on it. The same name on the same number is the same player.
+                    const sameName = mobileMatches.find(u => samePlayerKey(u.mobile, nameOfPlayer(u)) === samePlayerKey(mobile, `${firstName} ${lastName}`));
+                    if (sameName) {
+                        throw halt(409, {
+                            code: "PLAYER_ALREADY_REGISTERED",
+                            message: alreadyRegisteredMessage(`${firstName} ${lastName}`, sameName),
+                        });
+                    }
+
+                    // One number holds an account and four family members, at sign-up as
+                    // when a member is added from the Family tab.
+                    if (mobileMatches.length > MAX_FAMILY_MEMBERS) {
+                        throw halt(400, { code: "FAMILY_LIMIT_REACHED", message: FAMILY_LIMIT_MESSAGE });
+                    }
+                }
+
+                // 4. Upload Image (Using Unified Helper)
+                let photoUrl = await uploadBase64(photos, 'player-photos', 'profiles');
+
+                // 5. Generate Player ID
+                let newPlayerId;
+                try {
+                    newPlayerId = await getNextPlayerId();
+                } catch (idError) {
+                    console.error("Player ID Generation Error:", idError);
+                    throw new Error("Failed to generate Player ID.");
+                }
+
+                // 6. Insert into USERS table
+                const newUserId = crypto.randomUUID();
+                const { data: user, error } = await supabaseAdmin
+                    .from("users")
+                    .insert({
+                        id: newUserId,
+                        player_id: newPlayerId,
+                        first_name: firstName,
+                        last_name: lastName,
+                        name: `${firstName} ${lastName}`.trim(),
+                        email: normalizedEmail,
+                        mobile,
+                        dob,
+                        age,
+                        apartment,
+                        street,
+                        city,
+                        state,
+                        country,
+                        pincode,
+                        aadhaar,
+                        photos: photoUrl,
+                        password: password,
+                        role: 'player',
+                        // The proof above passed.
+                        verification: 'verified',
+                        gender: normalizedGender,
+                        // Only sent when filled in, so a database that has not yet run
+                        // add_flat_building_wing_and_tshirt_size.sql keeps registering
+                        // players who leave these optional fields blank.
+                        ...(cleanFlatBuildingWing(flatBuildingWing)
+                            ? { flat_building_wing: cleanFlatBuildingWing(flatBuildingWing) }
+                            : {}),
+                        ...(cleanTshirtSize(tshirtSize)
+                            ? { tshirt_size: cleanTshirtSize(tshirtSize) }
+                            : {})
+                    })
+                    .select()
+                    .maybeSingle();
+
+                if (error) throw error;
+
+                // 6b. Sharing a number makes family. The account is already created, so
+                //     a failure here is logged rather than failing the registration.
+                if (mobileMatches.length > 0) {
+                    try {
+                        // Still inside the number's lock, held for the whole sign-up: the
+                        // number's accounts are read here, so two people signing up on it
+                        // at once cannot each see a stale list and build two families.
+                        const { data: onNumber, error: onNumberError } = await supabaseAdmin
+                            .from("users")
+                            .select("id, age, dob, role, created_at")
+                            .eq("mobile", mobile)
+                            .eq("role", "player");
+                        if (onNumberError) throw onNumberError;
+                        await joinMobileFamily(user, onNumber || []);
+                    } catch (relationError) {
+                        console.error("AUTO FAMILY RELATION ERROR:", relationError);
+                    }
+                }
+
+                return user;
+            });
+        } catch (halted) {
+            if (halted?.halt) return res.status(halted.status).json(halted.body);
+            throw halted;
         }
 
         // 7. Insert School Details
@@ -965,6 +1024,33 @@ export const registerPlayer = async (req, res) => {
     }
 };
 
+/* ================= LOGIN ATTEMPT LIMITS ================= */
+
+// A default password is the date of birth and Player IDs run in order, so an
+// unlimited login is a guessing game. Wrong tries are counted per account and
+// per account + address; a right password starts the count again.
+const LOGIN_WINDOW_SECONDS = 10 * 60;
+const LOGIN_MAX_PER_ACCOUNT_AND_IP = 10;
+const LOGIN_MAX_PER_ACCOUNT = 30;
+
+const loginKeys = (kind, identifier, req) => {
+    const who = String(identifier ?? "").trim().toLowerCase().slice(0, 100);
+    const ip = String(req.headers["x-forwarded-for"] || req.ip || "").split(",")[0].trim().slice(0, 64);
+    return [`login:${kind}:${who}:${ip}`, `login:${kind}:${who}`];
+};
+
+/** Counts this attempt. When over the limit, answers 429 itself and returns false. */
+const allowLoginAttempt = async (keys, res) => {
+    const ok = (await takeAttempt(keys[0], LOGIN_MAX_PER_ACCOUNT_AND_IP, LOGIN_WINDOW_SECONDS))
+        && (await takeAttempt(keys[1], LOGIN_MAX_PER_ACCOUNT, LOGIN_WINDOW_SECONDS));
+    if (ok) return true;
+    const wait = Math.max(await attemptWait(keys[0]), await attemptWait(keys[1]));
+    res.status(429).json({ message: `Too many sign-in attempts. Please try again in ${waitText(wait)}.` });
+    return false;
+};
+
+const clearLoginAttempts = (keys) => Promise.all(keys.map((key) => clearAttempts(key)));
+
 /* ================= LOGIN PLAYER ================= */
 
 // A profile-selection token is only good for the few seconds it takes to tap a
@@ -1037,6 +1123,8 @@ export const loginPlayer = async (req, res) => {
         if (!playerIdOrAadhaar || !password) return res.status(400).json({ message: "Missing credentials" });
 
         const input = playerIdOrAadhaar.toString().trim();
+        const attemptKeys = loginKeys("player", input, req);
+        if (!(await allowLoginAttempt(attemptKeys, res))) return;
 
         // Candidates are every account this identifier could refer to. Only a
         // mobile number can resolve to more than one (a parent and their minors
@@ -1091,6 +1179,7 @@ export const loginPlayer = async (req, res) => {
         }
 
         if (matched.length === 0) return res.status(401).json({ message: "Invalid credentials" });
+        await clearLoginAttempts(attemptKeys);
 
         // The profile chooser, for mobile logins only: any family member's
         // password offers the whole family, the same set they could switch to
@@ -1366,6 +1455,8 @@ export const loginInstitute = async (req, res) => {
     try {
         const { email, password } = req.body;
         if (!email || !password) return res.status(400).json({ message: "Missing credentials" });
+        const attemptKeys = loginKeys("institute", email, req);
+        if (!(await allowLoginAttempt(attemptKeys, res))) return;
 
         console.log("🔍 [LoginInstitute] Attempting login for email:", email);
 
@@ -1413,6 +1504,7 @@ export const loginInstitute = async (req, res) => {
         }
 
         console.log("✅ [LoginInstitute] STEP 3 PASSED — Password matched");
+        await clearLoginAttempts(attemptKeys);
 
         // 403 — account has been rejected by superadmin
         if (user.verification === 'rejected') {
@@ -1456,6 +1548,8 @@ export const loginAdmin = async (req, res) => {
     try {
         const { email, password } = req.body;
         if (!email || !password) return res.status(400).json({ message: "Missing credentials" });
+        const attemptKeys = loginKeys("admin", email, req);
+        if (!(await allowLoginAttempt(attemptKeys, res))) return;
 
         const { data: user, error } = await supabaseAdmin.from("users").select("*").eq("email", email).maybeSingle();
 
@@ -1480,6 +1574,7 @@ export const loginAdmin = async (req, res) => {
             });
         }
         if (!adminPasswordMatch) return res.status(401).json({ message: "Invalid credentials" });
+        await clearLoginAttempts(attemptKeys);
 
         // Verification Checks — block only rejected admins
         // Pending admins get a token so frontend can show PendingApproval page

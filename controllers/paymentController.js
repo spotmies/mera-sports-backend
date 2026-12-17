@@ -169,7 +169,7 @@ const insertRegistrationRows = async ({ transaction, userId, eventId, groups, ro
 };
 
 // Insert transaction + verified registration rows as one unit.
-const recordVerifiedRegistration = async ({ orderId, paymentId, userId, eventId, amount, groups }) => {
+const recordVerifiedRegistration = async ({ orderId, paymentId, userId, eventId, amount, groups, documentUrl = null }) => {
     const { data: transaction, error: txError } = await supabaseAdmin.from("transactions").insert({
         order_id: orderId,
         payment_id: paymentId,
@@ -186,7 +186,7 @@ const recordVerifiedRegistration = async ({ orderId, paymentId, userId, eventId,
         userId,
         eventId,
         groups: allocateAmount(groups, amount),
-        rowFields: { status: "verified" },
+        rowFields: { status: "verified", ...(documentUrl ? { document_url: documentUrl } : {}) },
     });
 };
 
@@ -427,7 +427,7 @@ export const validateRegistration = async (req, res) => {
 // POST /api/payment/create-razorpay-order
 export const createRazorpayOrder = async (req, res) => {
     try {
-        const { eventId, amount } = req.body;
+        const { eventId, amount, document } = req.body;
         const userId = req.user?.id;
         if (!userId) return res.status(401).json({ message: "Unauthorized" });
         if (isStaffRole(req.user.role)) return res.status(403).json({ message: "Admins cannot register." });
@@ -467,6 +467,20 @@ export const createRazorpayOrder = async (req, res) => {
             });
         }
 
+        // The youth document is stored now and its link rides in the order
+        // notes, so verify, the webhook and reconcile can all attach it to the
+        // registration. A failed upload stops here, before anything is charged.
+        let documentUrl = null;
+        if (document) {
+            if (typeof document !== "string" || !document.startsWith("data:")) return res.status(400).json({ message: "Invalid document" });
+            documentUrl = await uploadBase64(document, "event-documents", "user-docs");
+            if (!documentUrl) return res.status(500).json({ message: "Failed to upload document" });
+            if (documentUrl.length > 250) {
+                console.error("Document URL too long for an order note:", documentUrl.length);
+                return res.status(500).json({ message: "Failed to attach document. Please pay by QR or contact the organiser." });
+            }
+        }
+
         await recordRulesAcceptance(event, userId, req.body.acceptedRules);
 
         const razorpay = getRazorpayInstance();
@@ -482,6 +496,7 @@ export const createRazorpayOrder = async (req, res) => {
                 // Razorpay caps a note value at 256 chars).
                 userId,
                 eventId: String(event.id),
+                ...(documentUrl ? { doc: documentUrl } : {}),
                 ...packEntriesIntoNotes(groups),
             },
         });
@@ -599,6 +614,7 @@ export const verifyRazorpayPayment = async (req, res) => {
             eventId: resolvedEventId,
             amount: paidAmount,
             groups,
+            documentUrl: orderNotes.doc || null,
         });
 
         dispatchRegistrationSideEffects({
@@ -681,7 +697,7 @@ export const getRazorpayOrderStatus = async (req, res) => {
         let registrationNo;
         try {
             ({ registrationNo } = await recordVerifiedRegistration({
-                orderId, paymentId, userId, eventId: resolvedEventId, amount, groups,
+                orderId, paymentId, userId, eventId: resolvedEventId, amount, groups, documentUrl: notes.doc || null,
             }));
         } catch (writeErr) {
             // The webhook may have won the race between our lookup and this insert.
@@ -825,6 +841,7 @@ export const razorpayWebhook = async (req, res) => {
                     eventId: notes.eventId,
                     amount,
                     groups,
+                    documentUrl: notes.doc || null,
                 });
                 console.log("Webhook fallback: registration created", registrationNo);
 

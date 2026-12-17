@@ -266,6 +266,9 @@ export const rejectInstitute = async (req, res) => {
             .eq("id", id);
 
         if (error) throw error;
+        // An approved bulk-import ticket must not outlive the account's approval.
+        const { error: ticketError } = await supabaseAdmin.from("institute_approvals").delete().eq("institute_id", id);
+        if (ticketError) throw ticketError;
         res.json({ success: true, message: "Institute / coach rejected successfully" });
     } catch (err) {
         console.error("REJECT INSTITUTE ERROR:", err);

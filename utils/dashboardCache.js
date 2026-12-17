@@ -1,5 +1,6 @@
 import { cacheDel } from "../config/redisClient.js";
 import { supabaseAdmin } from "../config/supabaseClient.js";
+import { emitUserEntriesChange } from "../services/realtimeService.js";
 
 /**
  * ============================================================
@@ -78,9 +79,10 @@ export const invalidateDashboardForRegistration = async ({ userId, teamId } = {}
             }
         }
 
-        await Promise.allSettled(
-            [...ids].filter(Boolean).map((id) => cacheDel(dashboardCacheKey(id)))
-        );
+        const list = [...ids].filter(Boolean);
+        await Promise.allSettled(list.map((id) => cacheDel(dashboardCacheKey(id))));
+        // The cache is clear, so a player whose page is open can read the new data now.
+        for (const id of list) emitUserEntriesChange(id);
     } catch (err) {
         console.warn("Dashboard cache invalidation skipped:", err.message);
     }

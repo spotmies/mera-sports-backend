@@ -159,6 +159,19 @@ export function emitSeatsChange(eventId = null) {
     });
 }
 
+/**
+ * This player's own entries changed (replaced, cancelled, verified, added...).
+ * Goes only to that user's private room, so only signed-in sockets hear it, and it
+ * carries no data: the page asks the dashboard again.
+ */
+export function emitUserEntriesChange(userId) {
+    if (!io || userId === null || userId === undefined || userId === "") return;
+    const id = String(userId);
+    throttled(`user|${id}|entries`, WINDOWS.default, () =>
+        io.to(`user:${id}`).emit("my_entries_changed", { at: Date.now() })
+    );
+}
+
 /** The list of events changed: one was created, edited or deleted. */
 export function emitEventsListChange(action, eventId = null) {
     if (!io) return;

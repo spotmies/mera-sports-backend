@@ -2,6 +2,7 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { buildCategoryTarget, registrationMatchesCategory } from "./categoryMatching.js";
 import { normalizeGender } from "./playerProfileFields.js";
 import { isMultiSport, sportTitle, withSport } from "./sportScope.js";
+import { isCategoryDeadlinePassed } from "./registrationWindow.js";
 
 /**
  * ============================================================
@@ -130,6 +131,8 @@ export const normalizeEventCategories = (event) => {
             // manual close switch. Kept on the normalized object rather than
             // re-read from the raw array so both live behind one lookup.
             registrationClosed: isObj ? c.registrationClosed === true : false,
+            // The category's own last day to register (YYYY-MM-DD); read by assertCategoriesOpen.
+            lastDateToRegister: isObj ? (c.lastDateToRegister ?? c.last_date_to_register ?? null) : null,
             // Read by assertPlayerEligible. Never persisted (toCategoryObject).
             ageRules: resolveCategoryAgeRules(isObj ? c : null, name),
             // Places in the category; absent when the organiser gave no number.
@@ -218,10 +221,9 @@ export const badRequestBody = (err) => ({
  * loaded — is already stale by the time the request lands here. A tab left open
  * since the morning would otherwise pay into a category that shut at 2pm.
  *
- * Only the manual flag is enforced. The `lastDateToRegister` deadline has never
- * been checked server-side on this path, and quietly starting to reject on it
- * here would change behaviour for every event, not just the ones an organiser
- * has closed by hand. That gap is worth closing on its own terms.
+ * Both closers are enforced: the manual flag, and the last date to register
+ * (inclusive, IST), falling back to the event's end date exactly as the player
+ * app does. The cart and the institute screens already applied the date.
  */
 export const assertCategoriesOpen = (event, requestedCategoryIds) => {
     const normalized = normalizeEventCategories(event);
@@ -232,6 +234,9 @@ export const assertCategoriesOpen = (event, requestedCategoryIds) => {
             // other 400s and re-read the event, instead of leaving an open-
             // looking tile behind a "category is closed" toast.
             throw badRequest(`Registration for "${cat.name}" has been closed by the organiser`, "CATEGORY_CLOSED", { categoryId: String(cat.id) });
+        }
+        if (cat && isCategoryDeadlinePassed(cat, event?.end_date)) {
+            throw badRequest(`Registration for "${cat.name}" has ended`, "CATEGORY_CLOSED", { categoryId: String(cat.id) });
         }
     }
 };
@@ -485,7 +490,7 @@ const memberDisplay = (member, user) => {
 export const loadActiveEventEntries = async (event) => {
     const { data: regs, error } = await supabaseAdmin
         .from("event_registrations")
-        .select("id, player_id, team_id, categories, status")
+        .select("id, player_id, team_id, categories, status, registration_no")
         .eq("event_id", event.id)
         .not("status", "in", INACTIVE_STATUS_FILTER);
     if (error) throw error;
@@ -521,6 +526,7 @@ export const loadActiveEventEntries = async (event) => {
                 entry,
                 matchType: entry && typeof entry === "object" ? entry.matchType || null : null,
                 payerId: reg.player_id ? String(reg.player_id) : null,
+                registrationNo: reg.registration_no || null,
                 teamUserIds,
             });
         }

@@ -12,7 +12,7 @@ import { getNextPlayerId } from "../utils/playerIdHelper.js";
 import { INDIAN_MOBILE_MESSAGE, cleanMobileDigits, normalizeIndianMobile } from "../utils/phone.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
 import { cleanFlatBuildingWing, cleanTshirtSize, normalizeGender } from "../utils/playerProfileFields.js";
-import { getFamily, getFamilyUsers, inSameFamily, leaveFamily, STORED_RELATION } from "../utils/family.js";
+import { FAMILY_LIMIT_MESSAGE, getFamily, getFamilyUsers, inSameFamily, leaveFamily, MAX_FAMILY_MEMBERS, STORED_RELATION } from "../utils/family.js";
 import { firstPassword, validDob, dobPassword as defaultPassword } from "../utils/dobPassword.js";
 import { loadEntryHistory, loadRefusedRequests } from "../utils/entryHistory.js";
 import { ADDRESS_DETAILS } from "../utils/eventPlayerDetails.js";
@@ -541,9 +541,6 @@ export const deleteAccount = async (req, res) => {
 // add a member and edit another member's details. Removing a member needs
 // that member's own password.
 
-const MAX_FAMILY_MEMBERS = 4;
-const FAMILY_LIMIT_MESSAGE = "You can add a minimum of 2 and a maximum of 4 family members per mobile number. The limit of 4 has been reached.";
-
 const FAMILY_ONLY_MESSAGE ="That player is not in your family.";
 
 const GENDER_VALUES_MESSAGE = "Gender must be Male or Female";
@@ -573,7 +570,8 @@ export const addFamilyMember = async (req, res) => {
 
         // The member joins the family's number. That is the anchor's number,
         // which every member shares.
-        const { anchorId, ids: familyIds } = await getFamily(userId);
+        const first = await getFamily(userId);
+        const { anchorId } = first;
         const { data: anchor } = await supabaseAdmin
             .from("users")
             .select("mobile")
@@ -581,17 +579,18 @@ export const addFamilyMember = async (req, res) => {
             .maybeSingle();
         if (!anchor) return res.status(404).json({ message: "Player not found" });
 
+        // The limit, the same-player check and the insert below run one request
+        // at a time per number: a double tap would otherwise pass them twice.
+        return await withMobileLock(anchor.mobile, async () => {
+        // Read inside the lock, so a request that just finished is counted.
         // Family members = everyone else on the number (what the Family tab lists).
+        const { ids: familyIds } = await getFamily(userId);
         if (familyIds.length - 1 >= MAX_FAMILY_MEMBERS) {
             return res.status(400).json({
                 code: "FAMILY_LIMIT_REACHED",
                 message: FAMILY_LIMIT_MESSAGE,
             });
         }
-
-        // The check and the insert below run one request at a time per number:
-        // a double tap would otherwise pass the same-player check twice.
-        return await withMobileLock(anchor.mobile, async () => {
         // The same name on the family's number is the same player.
         const sameName = await findSamePlayer(anchor.mobile, name);
         if (sameName) {

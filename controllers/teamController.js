@@ -281,6 +281,59 @@ const validateTeamMembers = (members, captainId) => {
     return null;
 };
 
+const MAX_TEAM_MEMBERS = 50;
+
+/**
+ * Teams are made only from players who already have an account. Each member
+ * the browser sends is looked up by id / Player ID and stored as the account
+ * they are (id, Player ID, name from the account); anyone who cannot be found,
+ * the captain, or the same account twice is refused with a message the
+ * captain can act on. Returns { error } or { members }.
+ */
+const resolveTeamMembers = async (members, captainId) => {
+    const list = Array.isArray(members) ? members : [];
+    if (list.length === 0) return { members: [] };
+    if (list.length > MAX_TEAM_MEMBERS) return { error: `A team can have at most ${MAX_TEAM_MEMBERS} members.` };
+
+    const ids = new Set();
+    const codes = new Set();
+    for (const m of list) {
+        if (isUuid(m?.id)) ids.add(m.id.trim());
+        const code = String(m?.player_id ?? "").trim();
+        if (code) { codes.add(code); codes.add(code.toUpperCase()); }
+    }
+    const fields = "id, player_id, first_name, last_name, name, role";
+    const [byIdRows, byCodeRows] = await Promise.all([
+        ids.size ? supabaseAdmin.from('users').select(fields).in('id', [...ids]) : { data: [] },
+        codes.size ? supabaseAdmin.from('users').select(fields).in('player_id', [...codes]) : { data: [] },
+    ]);
+    if (byIdRows.error) throw byIdRows.error;
+    if (byCodeRows.error) throw byCodeRows.error;
+    const byId = new Map();
+    const byCode = new Map();
+    for (const u of [...(byIdRows.data || []), ...(byCodeRows.data || [])]) {
+        if (u.role !== 'player') continue;
+        byId.set(String(u.id), u);
+        if (u.player_id) byCode.set(String(u.player_id).toUpperCase(), u);
+    }
+
+    const seen = new Set();
+    const resolved = [];
+    for (const m of list) {
+        const user = (isUuid(m?.id) && byId.get(m.id.trim()))
+            || (m?.player_id && byCode.get(String(m.player_id).trim().toUpperCase()))
+            || null;
+        const label = m?.name || m?.player_id || "A player";
+        if (!user) return { error: `${label} is not a registered player. Add players by their Player ID.` };
+        if (String(user.id) === String(captainId)) return { error: "You are the captain and already part of the team. Add other players as members." };
+        if (seen.has(String(user.id))) return { error: "The same player is added more than once." };
+        seen.add(String(user.id));
+        const name = `${user.first_name || ""} ${user.last_name || ""}`.trim() || user.name || m?.name || "";
+        resolved.push({ ...m, id: user.id, player_id: user.player_id, name });
+    }
+    return { members: resolved };
+};
+
 /** The same people, whatever order they were added in. */
 const sameRoster = (a, b) => {
     const left = Array.isArray(a) ? a : [];
@@ -321,19 +374,22 @@ export const createTeam = async (req, res) => {
 
         const memberError = validateTeamMembers(members, userId);
         if (memberError) return res.status(400).json({ success: false, message: memberError });
+        const checked = await resolveTeamMembers(members, userId);
+        if (checked.error) return res.status(400).json({ success: false, message: checked.error });
+        const realMembers = checked.members;
 
-        const same = await findSameTeam(userId, sport, members);
+        const same = await findSameTeam(userId, sport, realMembers);
         if (same) return refuseDuplicateTeam(res, same);
 
         const { data: profile } = await supabaseAdmin.from('users').select('first_name, last_name, mobile').eq('id', userId).maybeSingle();
         const captainName = profile ? `${profile.first_name} ${profile.last_name}`.trim() : "Unknown";
         const captainMobile = profile?.mobile || "";
 
-        const { data, error } = await supabaseAdmin.from('player_teams').insert([{ team_name, sport, captain_id: userId, captain_name: captainName, captain_mobile: captainMobile, members: members || [] }]).select().maybeSingle();
+        const { data, error } = await supabaseAdmin.from('player_teams').insert([{ team_name, sport, captain_id: userId, captain_name: captainName, captain_mobile: captainMobile, members: realMembers }]).select().maybeSingle();
         if (error) throw error;
 
         // Notify team members (async, non-blocking)
-        notifyTeamMembers(members, team_name, captainName).catch(e => console.error('Notify members error:', e));
+        notifyTeamMembers(realMembers, team_name, captainName).catch(e => console.error('Notify members error:', e));
 
         res.json({ success: true, team: data });
     } catch (err) {
@@ -405,10 +461,24 @@ export const updateTeam = async (req, res) => {
 
         // A body without `members` (e.g. a rename) keeps the roster as it is,
         // rather than wiping it.
-        const nextMembers = Array.isArray(members) ? members : (team.members || []);
+        let nextMembers = Array.isArray(members) ? members : (team.members || []);
 
         const memberError = validateTeamMembers(nextMembers, userId);
         if (memberError) return res.status(400).json({ success: false, message: memberError });
+
+        // Only the players being added are looked up: members already on the
+        // team (some old ones are known by mobile number alone) stay as they are.
+        const onTeam = new Set((team.members || []).flatMap((m) => [m?.id, m?.player_id, m?.mobile])
+            .filter(Boolean).map((v) => String(v).trim().toUpperCase()));
+        const isNewMember = (m) => ![m?.id, m?.player_id, m?.mobile].filter(Boolean)
+            .some((v) => onTeam.has(String(v).trim().toUpperCase()));
+        const additions = nextMembers.filter(isNewMember);
+        if (additions.length > 0) {
+            const checked = await resolveTeamMembers(additions, userId);
+            if (checked.error) return res.status(400).json({ success: false, message: checked.error });
+            const real = new Map(additions.map((m, i) => [m, checked.members[i]]));
+            nextMembers = nextMembers.map((m) => real.get(m) || m);
+        }
 
         // Roster lock: a registered pair/squad is who was entered and paid for.
         // While the team holds an active entry in an event that has not

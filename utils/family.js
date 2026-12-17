@@ -23,6 +23,11 @@ import { resolveAge } from "./age.js";
 
 export const STORED_RELATION = "Other";
 
+// One number holds an account and at most four family members. Adding a member
+// and signing up on a number that is already in use both stop here.
+export const MAX_FAMILY_MEMBERS = 4;
+export const FAMILY_LIMIT_MESSAGE = "You can add a minimum of 2 and a maximum of 4 family members per mobile number. The limit of 4 has been reached.";
+
 /** Anchor id and member ids of the family `userId` belongs to (a family of one when unlinked). */
 export const getFamily = async (userId) => {
     const { data: link, error: linkError } = await supabaseAdmin
