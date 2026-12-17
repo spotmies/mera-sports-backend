@@ -44,6 +44,7 @@ const RULES = [
     [new RegExp(`^/player/entries/${SEG}/(?:replace|cancel)$`), "seats", "seatsBody"],
     [new RegExp(`^/admin/(?:transactions|registrations|registration-requests|entry-refunds)/${SEG}/(?:verify|reject|replace-player|cancel|approve)$`), "seats", "seatsBody"],
     [/^\/admin\/add-entries$/, "seats", "seatsBody"],
+    [/^\/admin\/transactions\/bulk-update$/, "seats", "seatsBody"],
 ];
 
 const eventsRoutes = [

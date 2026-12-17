@@ -23,6 +23,7 @@ let io = null;
 
 const MAX_EVENT_ROOMS = 8; // per connection
 const LIST_ROOM = "events";
+const REG_ROOM = "registrations";
 const roomOf = (eventId) => `event:${eventId}`;
 
 // identifier ("evt_..." or a number) -> numeric id, so a join is one lookup at most per minute
@@ -85,6 +86,10 @@ export function initRealtime(httpServer) {
 
         socket.on("join_events", () => socket.join(LIST_ROOM));
         socket.on("leave_events", () => socket.leave(LIST_ROOM));
+
+        // The admin Transactions / All Registrations pages span every event.
+        socket.on("join_registrations", () => socket.join(REG_ROOM));
+        socket.on("leave_registrations", () => socket.leave(REG_ROOM));
     });
 
     console.log("🔌 Realtime: Socket.IO initialized");
@@ -147,6 +152,10 @@ export function emitEventChange(eventId, scope = "play") {
  */
 export function emitSeatsChange(eventId = null) {
     if (!io) return;
+    // Pages that list registrations across all events hear every registration change.
+    throttled("all|registrations", WINDOWS.seats, () =>
+        io.to(REG_ROOM).emit("registrations_changed", { eventId: eventId === null || eventId === undefined ? null : String(eventId), at: Date.now() })
+    );
     if (eventId !== null && eventId !== undefined) {
         const id = String(eventId);
         throttled(`${id}|seats`, WINDOWS.seats, () => io.to(roomOf(id)).emit("event_changed", { eventId: id, scope: "seats", at: Date.now() }));
