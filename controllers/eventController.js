@@ -696,11 +696,27 @@ export const categoryRemovalRefusal = async (eventId, nextCategories) => {
     };
 };
 
+// True once anything has been run for the event: a draw, a match or a league / heat.
+// From then on the competition format is fixed.
+const eventHasStarted = async (eventId) => {
+    const checks = await Promise.all([
+        supabaseAdmin.from("event_brackets").select("event_id").eq("event_id", eventId).limit(1),
+        supabaseAdmin.from("matches").select("event_id").eq("event_id", String(eventId)).limit(1),
+        supabaseAdmin.from("leagues").select("event_id").eq("event_id", eventId).limit(1),
+    ]);
+    for (const r of checks) if (r.error) throw r.error;
+    return checks.some((r) => (r.data || []).length > 0);
+};
+
 // GET /api/events/:id/category-registrations — { counts: { [categoryId]: n } }
 // Lets Edit Event show which categories hold registrations before a delete.
 export const getCategoryRegistrationCounts = async (req, res) => {
     try {
-        res.json({ success: true, counts: await countRegistrationsByCategory(req.params.id) });
+        const [counts, started] = await Promise.all([
+            countRegistrationsByCategory(req.params.id),
+            eventHasStarted(req.params.id),
+        ]);
+        res.json({ success: true, counts, started });
     } catch (err) {
         console.error("Category registration counts error:", err);
         res.status(500).json({ success: false, message: "Failed to load registration counts" });
@@ -806,6 +822,19 @@ export const updateEvent = async (req, res) => {
         }
         if (updates.hasOwnProperty('cancellation_last_date')) {
             updates.cancellation_last_date = dayOrNull(updates.cancellation_last_date);
+        }
+        if (updates.hasOwnProperty('event_format_type')) {
+            const { data: cur, error: curErr } = await supabaseAdmin.from('events').select('event_format_type').eq('id', id).maybeSingle();
+            if (curErr) throw curErr;
+            const before = cur?.event_format_type || null;
+            const after = updates.event_format_type || null;
+            if (cur && before !== after && await eventHasStarted(id)) {
+                return res.status(409).json({
+                    success: false,
+                    code: "FORMAT_LOCKED",
+                    message: "The competition format cannot be changed: draws, matches or leagues have already been created for this event.",
+                });
+            }
         }
         const sportsRefusal = await applyMultiSportRules(id, req.body, updates);
         if (sportsRefusal) {

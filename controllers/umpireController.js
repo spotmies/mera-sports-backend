@@ -473,7 +473,7 @@ export const umpireMe = handle("ME", async (req, res) => {
 
     const [panel, counts, results] = await Promise.all([
         read(supabaseAdmin.from("event_umpires").select("event_id").eq("umpire_id", umpire.id)).then((r) => r || []),
-        umpireMatchCounts(umpire.id),
+        umpireMatchCounts(umpire.id, umpire.mobile),
         umpireRecentResults(umpire.id),
     ]);
     const eventIds = panel.map((p) => p.event_id);
@@ -501,7 +501,7 @@ export const umpireMe = handle("ME", async (req, res) => {
             startTime: e.start_time || null,
             status: e.status || null,
             bannerUrl: e.banner_url || null,
-            matches: counts.get(String(e.id)) || { toScore: 0, done: 0, inProgress: 0 },
+            matches: counts.get(String(e.id)) || { toScore: 0, done: 0, inProgress: 0, blocked: 0 },
         })),
     });
 });

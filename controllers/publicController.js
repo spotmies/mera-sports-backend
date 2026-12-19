@@ -3,6 +3,7 @@ import { cacheGet, cacheSet } from "../config/redisClient.js";
 import { getPublicEventId, resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 // The single rule for "which rows belong to this category?" — see utils/categoryKeys.js.
 import { fetchCategoryBracketRows, isUuid } from "../utils/categoryKeys.js";
+import { normalizeTime } from "../utils/heatTime.js";
 
 /**
  * Sanitize a string for safe use in Supabase ilike / eq filters.
@@ -492,7 +493,34 @@ export const getPublicLeagueConfig = async (req, res) => {
             });
         }
 
-        const rawRules = data.rules || {};
+        let rawRules = data.rules || {};
+        // Heats being timed: what the umpire has typed so far shows to players too (the organiser's
+        // screen already shows it). A time half typed is not a time yet. Nothing is saved from this.
+        if (rawRules.format === "HEAT" && rawRules.timesLocked !== true && Array.isArray(rawRules.heats)) {
+            const { data: drafts, error: draftError } = await supabaseAdmin.from("heat_umpires")
+                .select("heat_id, draft").eq("event_id", eventId).eq("category_key", String(data.category_id)).is("submitted_at", null);
+            if (!draftError && drafts?.length) {
+                const byHeat = new Map(drafts.filter((d) => d.draft?.lanes).map((d) => [String(d.heat_id), d.draft.lanes]));
+                rawRules = {
+                    ...rawRules,
+                    heats: rawRules.heats.map((heat) => {
+                        const typed = byHeat.get(String(heat?.id));
+                        if (!typed || heat.status === "COMPLETED") return heat;
+                        const byPlayer = new Map(typed.map((t) => [String(t.playerId), t]));
+                        return {
+                            ...heat,
+                            lanes: (heat.lanes || []).map((lane) => {
+                                const t = byPlayer.get(String(lane.playerId));
+                                if (!t) return lane;
+                                if (["DNS", "DNF", "DSQ"].includes(t.outcome)) return { ...lane, time: undefined, outcome: t.outcome, dnf: true };
+                                const time = normalizeTime(t.time);
+                                return time ? { ...lane, time, outcome: undefined, dnf: false } : lane;
+                            }),
+                        };
+                    }),
+                };
+            }
+        }
         const pointsWin = Number(rawRules.pointsWin ?? rawRules.win ?? 3);
         const pointsLoss = Number(rawRules.pointsLoss ?? rawRules.loss ?? 0);
         const pointsDraw = Number(rawRules.pointsDraw ?? rawRules.draw ?? 1);

@@ -65,6 +65,29 @@ const resultSets = (score) => {
         ? [{ player1: score.player1, player2: score.player2 }] : [];
 };
 
+/**
+ * Who scored, per side, from a saved result: { label, a: { name: n }, b: { name: n } }, or null.
+ * The Pool tab keeps the match totals at the top ({ name: n } or [{ playerName, goals }]);
+ * an umpire's result keeps them set by set. Only the team list is shown, every member, 0 included.
+ */
+const resultGoals = (score, scoring) => {
+    if (!scoring.goals || !score || score.outcome) return null;
+    const read = (value, into) => {
+        if (Array.isArray(value)) value.forEach((e) => { if (e?.playerName) into[e.playerName] = (into[e.playerName] || 0) + (Number(e.goals) || 0); });
+        else if (value && typeof value === "object") Object.entries(value).forEach(([n, g]) => { into[n] = (into[n] || 0) + (Number(g) || 0); });
+    };
+    const side = (field, alt, members) => {
+        const found = {};
+        const filled = (v) => v && typeof v === "object" && Object.keys(v).length > 0;
+        if (filled(score[field])) read(score[field], found);
+        else if (filled(score.playerGoals?.[alt])) read(score.playerGoals[alt], found);
+        else for (const set of score.sets || []) read(set?.[field], found);
+        return Object.fromEntries(members.map((name) => [name, found[name] || 0]));
+    };
+    const a = side("homePlayerGoals", "home", scoring.goals.a), b = side("awayPlayerGoals", "away", scoring.goals.b);
+    return Object.keys(a).length || Object.keys(b).length ? { label: scoring.goals.label, a, b } : null;
+};
+
 /** "Group A", and "· Round 2" for a later league round. */
 const groupLabel = (ctx) => {
     const group = ctx.row.player_a?.group || ctx.row.player_b?.group;
@@ -112,9 +135,11 @@ const viewOf = (ctx) => {
         unavailableReason: status === "unavailable" ? notForUmpires(ctx) : null,
         draft: row.umpire_draft || null,
         result: row.status === "COMPLETED"
-            ? { sets: resultSets(row.score), text: scoreText(row.score), winner: sideOfWinner(row, sides), outcome }
+            ? { sets: resultSets(row.score), text: scoreText(row.score), winner: sideOfWinner(row, sides), outcome, goals: resultGoals(row.score, scoring) }
             : null,
         submittedAt: row.umpire_submitted_at || null,
+        // The umpire may fix their own submitted result (not a walkover / retired / disqualified one).
+        canCorrect: row.status === "COMPLETED" && Boolean(row.umpire_submitted_at) && !row.score?.outcome,
         updatedAt: row.updated_at,
     };
 };
@@ -293,6 +318,23 @@ const umpireBy = (req) => ({ role: "umpire", id: req.umpire.id, name: req.umpire
 
 // ─── Umpire endpoints ────────────────────────────────────────────────────────
 
+/** One event's match rows as { view, entrants }: what the umpire sees, and who plays (for flagOwn). */
+const matchItems = async (eventId, event, rows) => {
+    const leagues = (rows || []).some(isGroupRow) ? await loadLeagues(eventId) : [];
+    const bracketIds = [...new Set((rows || []).map((r) => r.bracket_id).filter(Boolean))];
+    const brackets = bracketIds.length
+        ? await read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").in("id", bracketIds))
+        : [];
+    const byId = new Map((brackets || []).map((b) => [String(b.id), b]));
+    return (rows || []).map((row) => {
+        const ctx = buildContext(row, byId.get(String(row.bracket_id)) || null, event, leagues);
+        const sides = sidesOf(ctx);
+        const players = sides.a && sides.b ? [sides.a, sides.b] : [];
+        const ids = new Set(players.map(entrantId));
+        return { row, view: viewOf(ctx), entrants: [...players, ...(ctx.league?.rules?.teams || []).filter((t) => ids.has(entrantId(t)))] };
+    });
+};
+
 // GET /api/umpire/events/:eventId/matches
 export const umpireEventMatches = handle("LIST", async (req, res) => {
     const eventId = await resolveEventIdByIdentifier(req.params.eventId);
@@ -312,19 +354,7 @@ export const umpireEventMatches = handle("LIST", async (req, res) => {
             .filter((r) => !r.umpire_id && roundsOfMine.has(`${r.bracket_id}|${r.round_name}`))
         : [];
     const rows = [...(mine || []), ...byes];
-    const leagues = (rows || []).some(isGroupRow) ? await loadLeagues(eventId) : [];
-    const bracketIds = [...new Set((rows || []).map((r) => r.bracket_id).filter(Boolean))];
-    const brackets = bracketIds.length
-        ? await read(supabaseAdmin.from("event_brackets").select("id, category, category_id, mode, bracket_data").in("id", bracketIds))
-        : [];
-    const byId = new Map((brackets || []).map((b) => [String(b.id), b]));
-    const items = (rows || []).map((row) => {
-        const ctx = buildContext(row, byId.get(String(row.bracket_id)) || null, event, leagues);
-        const sides = sidesOf(ctx);
-        const players = sides.a && sides.b ? [sides.a, sides.b] : [];
-        const ids = new Set(players.map(entrantId));
-        return { view: viewOf(ctx), entrants: [...players, ...(ctx.league?.rules?.teams || []).filter((t) => ids.has(entrantId(t)))] };
-    });
+    const items = await matchItems(eventId, event, rows);
     // The list is scored from directly, so it has to know this too.
     await flagOwn(items, req.umpire.mobile);
     const matches = items.map((i) => i.view)
@@ -464,22 +494,60 @@ export const umpireRecentResults = async (umpireId) => {
 };
 
 /** Counts per event for the umpire dashboard: still to score (in progress among them) and done. */
-export const umpireMatchCounts = async (umpireId) => {
-    const heats = await heatsForUmpire(umpireId);
-    const { data, error } = await supabaseAdmin.from("matches").select("event_id, status, umpire_draft").eq("umpire_id", umpireId);
+/**
+ * The umpire's counts per event, for the home screen and the event list. With their mobile,
+ * an unfinished match or heat they play in is `blocked`, not To score: they cannot score it
+ * (as on the event page). Only unfinished matches are looked at for that.
+ */
+export const umpireMatchCounts = async (umpireId, mobile = null) => {
+    const heats = await heatsForUmpire(umpireId, null, mobile);
+    const { data, error } = await supabaseAdmin.from("matches").select("*").eq("umpire_id", umpireId);
     if (error) {
         // Before the migration the column does not exist: no counts, home still works.
         if (error.code === "42703" || error.code === "PGRST204") return new Map();
         throw error;
     }
+    const own = mobile ? await ownOpenMatches(data || [], mobile) : new Set();
     const counts = new Map();
-    for (const r of [...(data || []), ...heats.map((h) => ({ event_id: h.eventId, status: h.status === "done" ? "COMPLETED" : "", umpire_draft: h.status === "in_progress" }))]) {
+    const rows = [
+        ...(data || []).map((r) => ({ event_id: r.event_id, status: r.status, umpire_draft: r.umpire_draft, own: own.has(String(r.id)) })),
+        ...heats.map((h) => ({ event_id: h.eventId, status: h.status === "done" ? "COMPLETED" : "", umpire_draft: h.status === "in_progress", own: Boolean(h.ownMatch) })),
+    ];
+    for (const r of rows) {
+        // A bye is shown for reference only; there is nothing to score (as on the event page).
+        if (r.status === "BYE") continue;
         const key = String(r.event_id);
-        if (!counts.has(key)) counts.set(key, { toScore: 0, done: 0, inProgress: 0 });
-        counts.get(key)[r.status === "COMPLETED" ? "done" : "toScore"]++;
-        if (r.status !== "COMPLETED" && r.umpire_draft) counts.get(key).inProgress++;
+        if (!counts.has(key)) counts.set(key, { toScore: 0, done: 0, inProgress: 0, blocked: 0 });
+        const c = counts.get(key);
+        if (r.status === "COMPLETED") c.done++;
+        else if (r.own) c.blocked++;
+        else {
+            c.toScore++;
+            if (r.umpire_draft) c.inProgress++;
+        }
     }
     return counts;
+};
+
+/** Ids of the unfinished matches (of these rows) the umpire plays in. */
+const ownOpenMatches = async (rows, mobile) => {
+    const open = rows.filter((r) => r.status !== "COMPLETED" && r.status !== "BYE");
+    const own = new Set();
+    if (!open.length) return own;
+    const byEvent = new Map();
+    for (const r of open) {
+        const key = String(r.event_id);
+        if (!byEvent.has(key)) byEvent.set(key, []);
+        byEvent.get(key).push(r);
+    }
+    const events = await read(supabaseAdmin.from("events").select("id, name, sport, sports, categories, event_format_type").in("id", [...byEvent.keys()]));
+    for (const [eventId, list] of byEvent) {
+        const event = (events || []).find((e) => String(e.id) === eventId) || null;
+        const items = await matchItems(eventId, event, list);
+        await flagOwn(items, mobile);
+        for (const i of items) if (i.view.ownMatch) own.add(String(i.row.id));
+    }
+    return own;
 };
 
 // ─── Admin: giving matches to umpires ────────────────────────────────────────
@@ -620,6 +688,29 @@ const saveBracket = async (bracket) => {
 export const correctMatchResult = handle("CORRECT", async (req, res) => {
     const ctx = await loadMatchContext(req.params.matchId);
     if (!ctx) return refuse(res, 404, "Match not found.");
+    await applyCorrection(ctx, req, res, await adminBy(req.user), "admin_correct");
+});
+
+// POST /api/umpire/matches/:matchId/correct  { sets | winner, reason, updatedAt }
+// The umpire fixes a mistake in a result they submitted, by the same rules as the organiser's
+// correction (a changed winner only while the next match is unplayed). Not once the organiser
+// has corrected it, or for a walkover / retired / disqualified result.
+export const umpireCorrect = handle("UMPIRE CORRECT", async (req, res) => {
+    const ctx = await myMatch(req, res);
+    if (!ctx) return;
+    const { row } = ctx;
+    if (row.status !== "COMPLETED" || !row.umpire_submitted_at) return refuse(res, 409, "Only a result you submitted can be corrected here.", "CANNOT_CORRECT");
+    if (String(req.body?.updatedAt || "") !== String(row.updated_at)) return refuse(res, 409, "This match was changed by someone else. Reload it to see the latest.", "STALE");
+    const sides = sidesOf(ctx);
+    if (sides.a && sides.b && (await umpirePlaysIn(sides, req.umpire.mobile, ctx.league?.rules?.teams || []))) {
+        return refuse(res, 403, "You are playing in this match, so you cannot score it.", "OWN_MATCH");
+    }
+    const logged = await read(supabaseAdmin.from("match_score_log").select("id").eq("match_id", row.id).eq("action", "admin_correct").limit(1));
+    if (logged?.length) return refuse(res, 409, "The organiser has corrected this result. Ask them if it needs another change.", "CANNOT_CORRECT");
+    await applyCorrection(ctx, req, res, umpireBy(req), "umpire_correct");
+});
+
+const applyCorrection = async (ctx, req, res, by, action) => {
     const { row } = ctx;
     const reason = String(req.body?.reason || "").trim();
     if (reason.length < 5) return refuse(res, 400, "Write the reason for the correction (at least 5 letters).");
@@ -637,7 +728,6 @@ export const correctMatchResult = handle("CORRECT", async (req, res) => {
     const oldWinner = sideOfWinner(row, sides);
     const winnerChanged = finished.winner !== oldWinner;
     const before = resultOf(row);
-    const by = await adminBy(req.user);
 
     // What has to be taken back out of the draw before the new score goes in.
     let revert = null; // the bracket match whose winner is withdrawn
@@ -694,10 +784,10 @@ export const correctMatchResult = handle("CORRECT", async (req, res) => {
     await afterResult(ctx);
 
     const saved = await read(supabaseAdmin.from("matches").select("*").eq("id", row.id).maybeSingle());
-    await logScore({ row: saved, action: "admin_correct", by, before, after: resultOf(saved), reason: reason.slice(0, MAX_REASON) });
+    await logScore({ row: saved, action, by, before, after: resultOf(saved), reason: reason.slice(0, MAX_REASON) });
     await invalidateMatchesCache(row.event_id);
     res.json({ success: true, match: saved, winnerChanged });
-});
+};
 
 // GET /api/admin/match-score-log/:matchId
 // The match's history, plus what a correction form needs.

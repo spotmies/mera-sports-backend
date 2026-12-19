@@ -16,10 +16,10 @@ import {
 } from "../controllers/umpireController.js";
 import {
     assignMatchesUmpire, assignMatchUmpire, correctMatchResult, matchScoreLog,
-    umpireEventMatches, umpireMatch, umpireOutcome, umpireSaveDraft, umpireSubmit,
+    umpireCorrect, umpireEventMatches, umpireMatch, umpireOutcome, umpireSaveDraft, umpireSubmit,
 } from "../controllers/umpireScoringController.js";
 import {
-    assignHeatUmpire, listHeatAssignments, umpireHeat, umpireHeatDraft, umpireHeatSubmit,
+    assignHeatUmpire, listHeatAssignments, umpireHeat, umpireHeatDraft, umpireHeatReopen, umpireHeatSubmit,
 } from "../controllers/umpireHeatController.js";
 import { fromBody, fromParam, fromRow, requireEventAccess } from "../middleware/eventAccess.js";
 import { verifyAdmin } from "../middleware/rbacMiddleware.js";
@@ -61,10 +61,12 @@ umpireRoutes.get("/matches/:matchId", verifyUmpire, umpireMatch);
 umpireRoutes.put("/matches/:matchId/draft", verifyUmpire, umpireSaveDraft);
 umpireRoutes.post("/matches/:matchId/submit", verifyUmpire, umpireSubmit);
 umpireRoutes.post("/matches/:matchId/outcome", verifyUmpire, umpireOutcome);
+umpireRoutes.post("/matches/:matchId/correct", verifyUmpire, umpireCorrect);
 
 const HEAT = "/events/:eventId/heats/:categoryKey/:heatId";
 umpireRoutes.get(HEAT, verifyUmpire, umpireHeat);
 umpireRoutes.put(`${HEAT}/draft`, verifyUmpire, umpireHeatDraft);
 umpireRoutes.post(`${HEAT}/submit`, verifyUmpire, umpireHeatSubmit);
+umpireRoutes.post(`${HEAT}/reopen`, verifyUmpire, umpireHeatReopen);
 
 export default umpireRoutes;

@@ -62,6 +62,8 @@ const heatView = (assignment, league, event) => {
             members: memberNames(p),
             time: lane.time || "",
             outcome: markOf(lane),
+            // Finishing place as the organiser's screen has it (ties and tie-breaks included).
+            position: done && !markOf(lane) && Number(lane.position) > 0 ? Number(lane.position) : null,
         };
     });
     // A draft typed for a different line-up no longer applies.
@@ -80,6 +82,10 @@ const heatView = (assignment, league, event) => {
         status: done ? "done" : draftFits ? "in_progress" : "ready",
         draft: !done && draftFits ? assignment.draft : null,
         submittedAt: assignment.submitted_at || null,
+        // The organiser changed it after the umpire submitted: their times are the ones that count.
+        correctedByAdmin: Boolean(heat.adminEditedAt),
+        // The umpire may take back a heat they submitted, until the organiser locks or builds on it.
+        canReopen: done && !league.rules.timesLocked && Boolean(heat.umpireSubmittedAt) && !heat.adminEditedAt && Boolean(assignment.submitted_at),
         updatedAt: assignment.updated_at,
     };
 };
@@ -127,14 +133,44 @@ export const unassignHeats = async ({ umpireId, eventId = null }) => {
 };
 
 /**
- * The admin cleared this round's times: typed times not yet submitted go too,
+ * The admin cleared this round's times: typed and submitted umpire times go too,
  * and an umpire's open screen is out of date. The umpire and court stay.
  */
 export const clearHeatDrafts = async (eventId, categoryKey) => {
     const { error } = await supabaseAdmin.from("heat_umpires")
-        .update({ draft: null, updated_at: now() })
-        .eq("event_id", eventId).eq("category_key", categoryKey).is("submitted_at", null);
+        .update({ draft: null, submitted_at: null, updated_at: now() })
+        .eq("event_id", eventId).eq("category_key", categoryKey);
     if (error && !missingTable(error)) console.error("UMPIRE CLEAR HEAT DRAFTS ERROR:", error.message || error);
+};
+
+/**
+ * The admin saved the round with new heat ids (heats redistributed): the umpire given
+ * Heat 2 keeps Heat 2. Each assignment whose heat is gone moves to the new heat with the
+ * same number, unless that one already has an umpire. The line-up may have changed, so
+ * what was typed is dropped. Without this the heats vanished from the umpire's screen.
+ */
+export const carryHeatUmpires = async (eventId, categoryKey, oldHeats, newHeats) => {
+    if (!Array.isArray(oldHeats) || !Array.isArray(newHeats)) return;
+    const newIds = new Set(newHeats.map((h) => String(h?.id)));
+    if (oldHeats.every((h) => newIds.has(String(h?.id)))) return;
+    const { data: rows, error } = await supabaseAdmin.from("heat_umpires").select("heat_id")
+        .eq("event_id", eventId).eq("category_key", categoryKey);
+    if (error) {
+        if (!missingTable(error)) console.error("UMPIRE CARRY HEATS ERROR:", error.message || error);
+        return;
+    }
+    const taken = new Set((rows || []).map((r) => String(r.heat_id)));
+    for (const row of rows || []) {
+        if (newIds.has(String(row.heat_id))) continue;
+        const old = oldHeats.find((h) => String(h?.id) === String(row.heat_id));
+        const target = old && newHeats.find((h) => Number(h?.heatNumber) === Number(old.heatNumber) && !taken.has(String(h.id)));
+        if (!target) continue;
+        const { error: moveError } = await supabaseAdmin.from("heat_umpires")
+            .update({ heat_id: String(target.id), draft: null, submitted_at: null, updated_at: now() })
+            .eq("event_id", eventId).eq("category_key", categoryKey).eq("heat_id", row.heat_id);
+        if (moveError) console.error("UMPIRE CARRY HEATS ERROR:", moveError.message || moveError);
+        else { taken.add(String(target.id)); taken.delete(String(row.heat_id)); }
+    }
 };
 
 /**
@@ -266,6 +302,41 @@ const myHeat = async (req, res) => {
     return { eventId, key, heat, assignment, league, event, view, ownMatch };
 };
 
+// POST .../reopen  { updatedAt }  The umpire corrects a mistake in a heat they submitted.
+// Their times come back as a draft; the heat shows In Progress until they submit again.
+export const umpireHeatReopen = handle("REOPEN", async (req, res) => {
+    const ctx = await myHeat(req, res);
+    if (!ctx) return;
+    if (!ctx.view.canReopen) {
+        return refuse(res, 409, ctx.view.correctedByAdmin
+            ? "The organiser has changed this heat. Ask them if it needs another change."
+            : "This heat can no longer be changed here. Ask the organiser.", "CANNOT_REOPEN");
+    }
+    if (ctx.ownMatch) return refuse(res, 403, "You are in this heat, so you cannot time it.", "OWN_MATCH");
+    if (String(req.body?.updatedAt || "") !== String(ctx.assignment.updated_at)) {
+        return refuse(res, 409, "This heat was changed by someone else. Reload it to see the latest.", "STALE");
+    }
+    // A later round was made from these times: they are no longer the umpire's to change.
+    const { base, round } = splitKey(ctx.key);
+    const next = await loadRound(ctx.eventId, `${base}_HR${round + 1}`);
+    if (next) return refuse(res, 409, "The next round is already made from these times. Ask the organiser.", "CANNOT_REOPEN");
+
+    const draft = { lanes: ctx.view.lanes.map((l) => ({ playerId: l.playerId, time: l.time, outcome: l.outcome })), savedAt: now() };
+    const claimed = await claim(ctx, { draft, submitted_at: null });
+    if (!claimed) return refuse(res, 409, "This heat was changed by someone else. Reload it to see the latest.", "STALE");
+    const written = await writeHeat(ctx.eventId, ctx.key, ctx.heat, (heat) => {
+        if (heat.adminEditedAt || !heat.umpireSubmittedAt) return { error: "The organiser has changed this heat." };
+        const { umpireSubmittedAt: _s, ...rest } = heat;
+        return { heat: { ...rest, status: "IP" } };
+    });
+    if (written.error) {
+        await supabaseAdmin.from("heat_umpires").update({ draft: null, submitted_at: ctx.assignment.submitted_at, updated_at: now() })
+            .eq("event_id", ctx.eventId).eq("category_key", ctx.key).eq("heat_id", ctx.heat);
+        return refuse(res, 409, written.error, "CANNOT_REOPEN");
+    }
+    res.json({ success: true, heat: heatView(claimed, written.league, ctx.event) });
+});
+
 const writable = (ctx, req, res) => {
     if (ctx.view.status === "done") return refuse(res, 409, "This heat already has its times. Ask the organiser if they need a change.", "ALREADY_DONE"), false;
     if (ctx.ownMatch) return refuse(res, 403, "You are in this heat, so you cannot time it. Ask the organiser to give it to another umpire.", "OWN_MATCH"), false;
@@ -349,6 +420,7 @@ export const umpireHeatSubmit = handle("SUBMIT", async (req, res) => {
         return {
             heat: {
                 ...heat,
+                adminEditedAt: undefined,
                 status: "COMPLETED",
                 umpireSubmittedAt: stamp,
                 lanes: next.map((l) => (order.includes(l.playerId) ? { ...l, position: order.indexOf(l.playerId) + 1 } : l)),

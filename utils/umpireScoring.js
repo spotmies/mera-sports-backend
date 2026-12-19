@@ -55,7 +55,22 @@ export const umpireCategoryLabel = (event, cat, fallback = "") => {
     return sport ? `${sport} · ${label}` : label;
 };
 
+/** Same rule as the admin and public sites: an unnamed team is "Ravi & Raju & ... (Captain)"; long ones show as "<Captain>'s team". */
+export const compactTeamName = (name) => {
+    const text = String(name ?? "").trim();
+    const m = text.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
+    const parts = (m ? m[1] : text).split(/\s+&\s+/).filter(Boolean);
+    if (parts.length < 3) return text;
+    const captain = (m ? m[2] : parts[0]).trim();
+    return captain ? `${captain}'s team` : text;
+};
+
 export const sideName = (p) => {
+    const name = sideNameRaw(p);
+    return compactTeamName(name);
+};
+
+const sideNameRaw = (p) => {
     if (!p || typeof p !== "object") return "";
     if (p.name) return String(p.name);
     const members = Array.isArray(p.members) ? p.members.map((m) => m?.name).filter(Boolean) : [];

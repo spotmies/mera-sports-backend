@@ -29,7 +29,7 @@ const RULES = [
     // umpires
     [new RegExp(`^/admin/events/${SEG}/umpires(?:/|$)`), "umpires", "param"],
     [new RegExp(`^/umpire/matches/(${UUID})/draft$`), "draft", "match"],
-    [new RegExp(`^/umpire/matches/(${UUID})/(?:submit|outcome)$`), "play", "match"],
+    [new RegExp(`^/umpire/matches/(${UUID})/(?:submit|outcome|correct)$`), "play", "match"],
     [new RegExp(`^/umpire/events/${SEG}/heats/[^/]+/[^/]+/draft$`), "draft", "param"],
     [new RegExp(`^/umpire/events/${SEG}/heats/`), "play", "param"],
     [new RegExp(`^/admin/umpire-assignments/(${UUID})$`), "play", "match"],

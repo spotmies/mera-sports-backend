@@ -1,4 +1,4 @@
-import { clearHeatDrafts, keepUmpireHeats } from "./umpireHeatController.js";
+import { carryHeatUmpires, clearHeatDrafts, keepUmpireHeats } from "./umpireHeatController.js";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { invalidateMatchesCache } from "../utils/matchesCache.js";
@@ -269,6 +269,8 @@ export const saveLeagueConfig = async (req, res) => {
 
         let data = null;
         let error = null;
+        // The heats as stored before this save, to move umpires to redistributed heats.
+        let storedHeats = null;
 
         if (isHeatConfig && categoryIdValue) {
             const { data: existingByCategoryId } = await supabaseAdmin
@@ -277,9 +279,11 @@ export const saveLeagueConfig = async (req, res) => {
                 .eq("event_id", eventId)
                 .eq("category_id", categoryIdValue)
                 .maybeSingle();
+            storedHeats = existingByCategoryId?.rules?.heats ?? null;
 
             // A screen opened before an umpire submitted a heat must not undo it.
-            if (Array.isArray(cleanedRules.heats)) {
+            // A deliberate "Reset times" (clearUmpireDrafts) is not a stale screen: it must win.
+            if (Array.isArray(cleanedRules.heats) && req.body.clearUmpireDrafts !== true) {
                 upsertPayload.rules = { ...cleanedRules, heats: keepUmpireHeats(existingByCategoryId?.rules?.heats, cleanedRules.heats) };
             }
 
@@ -314,6 +318,9 @@ export const saveLeagueConfig = async (req, res) => {
 
         if (isHeatConfig && categoryIdValue && req.body.clearUmpireDrafts === true) {
             await clearHeatDrafts(eventId, categoryIdValue);
+        }
+        if (isHeatConfig && categoryIdValue && Array.isArray(upsertPayload.rules?.heats)) {
+            await carryHeatUmpires(eventId, categoryIdValue, storedHeats, upsertPayload.rules.heats);
         }
         
         //console.log(`✅ League saved successfully for categoryId=${categoryId}`);
@@ -669,6 +676,15 @@ export const deleteLeague = async (req, res) => {
 
         if (deleteError) {
             throw deleteError;
+        }
+
+        // Heats are gone, so the umpires' assignments and typed or submitted times for them go too.
+        if (leagueRecord.rules?.format === "HEAT") {
+            const { error: umpireError } = await supabaseAdmin.from("heat_umpires").delete()
+                .eq("event_id", eventId).eq("category_key", String(leagueRecord.category_id));
+            if (umpireError && !["42P01", "PGRST205"].includes(umpireError.code)) {
+                console.error("DELETE HEAT UMPIRES ERROR:", umpireError.message || umpireError);
+            }
         }
 
         return res.json({
