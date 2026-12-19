@@ -12,6 +12,7 @@ import { isReceiptEligible } from "../utils/approvalNotifications.js";
 import { formatDateIST } from "../utils/dateFormat.js";
 import { afterEntriesRecorded } from "../utils/entriesRecorded.js";
 import { completeCartCheckout } from "./cartController.js";
+import { activateSubscriptionOrder } from "./adminSubscriptionController.js";
 import { completeInstituteCheckout } from "./instituteEntryController.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
 import { acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
@@ -791,6 +792,12 @@ export const razorpayWebhook = async (req, res) => {
             const amountPaise = paymentEntity?.amount; // in paise
             const notes = paymentEntity?.notes || {};
 
+            // An admin buying a subscription plan (SP-037). Ignored when the
+            // order is not in this database (QA and PROD share one account).
+            if (notes.adminSubscription) {
+                const result = await activateSubscriptionOrder({ orderId, paymentId, amountPaise });
+                return res.json({ received: true, ...(result.ignored ? { ignored: "unknown subscription order" } : {}) });
+            }
             // A cart order (several tournaments) has its own recorder. It
             // ignores an order that is not in this database (QA and PROD share
             // one Razorpay account).

@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import jwt from "jsonwebtoken";
 import { cacheDel, cacheGet, cacheSet } from "../config/redisClient.js";
 import { supabaseAdmin } from "../config/supabaseClient.js";
+import { subscriptionAllowsFeature } from "../utils/adminSubscription.js";
 
 dotenv.config({ quiet: true });
 
@@ -119,7 +120,9 @@ export const adminHasPermission = async (user, key) => {
     if (user?.role === 'superadmin') return true;
     const permissions = await loadAdminPermissions(user.id);
     if (permissions.permit === false) return false;
-    return OPT_IN_PERMISSION_KEYS.includes(key) ? permissions[key] === true : permissions[key] !== false;
+    const granted = OPT_IN_PERMISSION_KEYS.includes(key) ? permissions[key] === true : permissions[key] !== false;
+    // Both must say yes: the super admin's switch AND the admin's plan.
+    return granted && await subscriptionAllowsFeature(user, key);
 };
 
 // Use after verifyAdmin (or after a middleware that sets req.user). Only admin

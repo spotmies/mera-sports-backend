@@ -1,5 +1,6 @@
 import QRCode from 'qrcode';
 import { supabaseAdmin } from "../config/supabaseClient.js";
+import { checkCanCreateEvent, recordEventCreated } from "../utils/adminSubscription.js";
 import { cacheGet, cacheSet, cacheDel } from "../config/redisClient.js";
 import { getPublicEventId, resolveEventByIdentifier, resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { PAYMENT_GATEWAYS, PAYMENT_SETTING_FIELDS, acceptsManual, normalizePaymentGateway } from "../utils/paymentGateway.js";
@@ -447,6 +448,9 @@ export const createEvent = async (req, res) => {
         // A multi-sport event sends a `sports` list instead of one sport.
         const wantsSeveralSports = Array.isArray(req.body.sports) && req.body.sports.length > 0;
         if (!name || (!sport && !wantsSeveralSports) || !start_date) return res.status(400).json({ message: "Missing required fields" });
+        // Subscription (SP-037): an admin needs an active plan with an event slot left.
+        const subscriptionBlock = await checkCanCreateEvent(req.user);
+        if (subscriptionBlock) return res.status(subscriptionBlock.status).json({ message: subscriptionBlock.message, code: subscriptionBlock.code });
         let severalSports = null;
         if (wantsSeveralSports) {
             const { sports, error: sportsError } = normalizeSports(req.body.sports);
@@ -534,6 +538,7 @@ export const createEvent = async (req, res) => {
 
         if (error) throw error;
         data.public_id = getPublicEventId(data);
+        await recordEventCreated(req.user, data);
 
         // QR Code
         try {

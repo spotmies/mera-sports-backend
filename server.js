@@ -11,6 +11,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import express from "express";
 import adminRoutes from "./routes/adminRoutes.js"; // Added Admin Routes
+import adminSubscriptionRoutes from "./routes/adminSubscriptionRoutes.js";
 import advertisementRoutes from "./routes/advertisementRoutes.js";
 import analyticsRoutes, { adminAnalyticsRoutes } from "./routes/analyticsRoutes.js";
 import apartmentRoutes from "./routes/apartmentRoutes.js";
@@ -72,6 +73,7 @@ app.use("/api/analytics", analyticsRoutes); // Public, unauthenticated ingest fr
 // Mounted ahead of the generic /api/admin routers so the more specific prefix
 // always wins, regardless of what path patterns those routers grow later.
 app.use("/api/admin/analytics", adminAnalyticsRoutes);
+app.use("/api/admin/subscriptions", adminSubscriptionRoutes); // Admin plans (SP-037)
 app.use("/api/admin/matches", matchRoutes); // Scoreboard Matches Routes (Prioritized)
 app.use("/api/admin", adminUmpireRoutes); // Umpire accounts + event umpire panels
 app.use("/api/admin", leagueRoutes); // League routes (must be before bracket/admin to match /events/.../league)

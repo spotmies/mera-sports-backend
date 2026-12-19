@@ -1,4 +1,5 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
+import { FEATURE_KEYS, getSubscriptionState, planAllowsFeature } from "../utils/adminSubscription.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
 import { createNotification } from "../services/notificationService.js";
 import { getManageableEventIds, invalidateEventAccessCache } from "../middleware/eventAccess.js";
@@ -690,7 +691,18 @@ export const getMyPermissions = async (req, res) => {
             player_profiles: perm?.player_profiles === true,
         };
 
-        res.json({ success: true, permissions });
+        // A feature the admin's subscription plan does not include is off too
+        // (no plan at all = every plan feature off). Same rule as requirePermission.
+        const state = await getSubscriptionState(req.user.id);
+        const planFeatures = {};
+        if (!state.missing) {
+            FEATURE_KEYS.forEach((key) => {
+                planFeatures[key] = planAllowsFeature(state.current, key);
+                if (!planFeatures[key]) permissions[key] = false;
+            });
+        }
+
+        res.json({ success: true, permissions, planFeatures });
     } catch (err) {
         console.error("GET MY PERMISSIONS ERROR:", err);
         res.status(500).json({ message: "Failed to fetch own permissions" });
