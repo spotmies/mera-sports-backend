@@ -45,6 +45,7 @@ const planOut = (plan) => ({
     features: plan.features,
     is_public: plan.is_public,
     is_active: plan.is_active,
+    is_popular: plan.is_popular === true,
     sort_order: plan.sort_order,
     created_at: plan.created_at,
     updated_at: plan.updated_at,
@@ -100,6 +101,7 @@ const readPlanBody = (body, { partial = false } = {}) => {
     }
     if (has("is_public")) values.is_public = body.is_public === true;
     if (has("is_active")) values.is_active = body.is_active === true;
+    if (has("is_popular")) values.is_popular = body.is_popular === true;
     if (has("sort_order")) {
         const order = Number(body.sort_order);
         values.sort_order = Number.isInteger(order) ? order : 0;
