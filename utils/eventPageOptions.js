@@ -23,6 +23,7 @@ export const AD_SLOTS = {
     "tournament-presented": 1,
     "tournament-offer": 2,
     "registration-credit": 1,
+    "confirmation-offer": 2,
 };
 const AD_ID = /^[0-9a-f-]{36}$/i;
 

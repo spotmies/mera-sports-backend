@@ -8,7 +8,10 @@ const canManageAds = [verifyAdmin, requirePermission("advertisements")];
 
 const router = express.Router();
 
-router.get("/", cacheRoute("ads", 120), getAdvertisements);
+// Only the player site's list is cached. The admin list (paged, with a token) is
+// always read fresh so a newly saved ad shows up straight away.
+const cachePublicList = cacheRoute("ads", 120);
+router.get("/", (req, res, next) => (req.query.scope === "public" ? cachePublicList(req, res, next) : next()), getAdvertisements);
 router.post("/", canManageAds, createAdvertisement);
 router.patch("/reorder", canManageAds, reorderAdvertisements);
 router.put("/:id", canManageAds, updateAdvertisement);

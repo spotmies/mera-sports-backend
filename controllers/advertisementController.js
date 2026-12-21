@@ -14,7 +14,11 @@ const readInOrder = async (build) => {
     return result;
 };
 const applyOrder = (query, byPosition) =>
-    (byPosition ? query.order("sort_order", { ascending: true }) : query).order("created_at", { ascending: false });
+    // `id` last: ads saved in one batch share a timestamp, and without a final
+    // tie-break the database may return them in a different order each time.
+    (byPosition ? query.order("sort_order", { ascending: true }) : query)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true });
 
 // Today in India (the site's dates are Indian dates), as YYYY-MM-DD.
 const todayIst = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
