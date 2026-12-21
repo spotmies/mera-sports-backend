@@ -6,6 +6,16 @@ import { getManageableEventIds, invalidateEventAccessCache } from "../middleware
 import { withoutPassword } from "../utils/userSanitize.js";
 import { invalidateAdminAuthCache, invalidateAdminPermissionCache } from "../middleware/rbacMiddleware.js";
 import { accountFields } from "../utils/instituteAccounts.js";
+import { logAdminAccess } from "../utils/adminAccessLog.js";
+
+// Who is being changed and who is changing them, for the access log.
+const accessSnapshot = async (targetId, actorId) => {
+    const [{ data: target }, { data: actor }] = await Promise.all([
+        supabaseAdmin.from("users").select("id, name, email").eq("id", targetId).maybeSingle(),
+        supabaseAdmin.from("users").select("id, name").eq("id", actorId).maybeSingle(),
+    ]);
+    return { target: target || { id: targetId }, actor: actor || { id: actorId } };
+};
 
 // GET /api/admin/list-admins
 export const listAdmins = async (req, res) => {
@@ -303,6 +313,8 @@ export const approveAdmin = async (req, res) => {
 
         // verifyAdmin caches status for a minute; let the approval apply now.
         await Promise.all([invalidateAdminAuthCache(adminId), invalidateAdminPermissionCache(adminId)]);
+        const snap = await accessSnapshot(adminId, req.user.id);
+        await logAdminAccess({ admin: snap.target, action: "approved", actor: snap.actor });
         res.json({ success: true, message: "Admin approved successfully" });
     } catch (err) {
         console.error("APPROVE ADMIN ERROR:", err);
@@ -316,6 +328,8 @@ export const rejectAdmin = async (req, res) => {
         const { error } = await supabaseAdmin.from("users").update({ verification: "rejected" }).eq("id", req.params.id);
         if (error) throw error;
         await invalidateAdminAuthCache(req.params.id);
+        const snap = await accessSnapshot(req.params.id, req.user.id);
+        await logAdminAccess({ admin: snap.target, action: "rejected", actor: snap.actor });
         res.json({ success: true, message: "Admin application rejected" });
     } catch (err) {
         console.error("REJECT ADMIN ERROR:", err);
@@ -341,6 +355,8 @@ export const deleteAdmin = async (req, res) => {
         if (!['admin', 'superadmin', 'institutehead'].includes(target.role)) {
             return res.status(400).json({ message: "Only admin accounts can be deleted here" });
         }
+
+        const deleteSnap = await accessSnapshot(targetAdminId, superAdminId);
 
         // 1. Unassign events
         const { error: unassignError } = await supabaseAdmin.from('events').update({ assigned_to: null }).eq('assigned_to', targetAdminId);
@@ -373,6 +389,7 @@ export const deleteAdmin = async (req, res) => {
             invalidateAdminPermissionCache(targetAdminId),
             invalidateEventAccessCache(targetAdminId),
         ]);
+        await logAdminAccess({ admin: deleteSnap.target, action: "deleted", actor: deleteSnap.actor });
         res.json({ success: true, message: "Admin deleted and events re-organized." });
     } catch (err) {
         console.error("DELETE ADMIN ERROR:", err);
@@ -495,6 +512,10 @@ export const updateAdminRole = async (req, res) => {
         // Fetch names for notification text
         const { data: targetAdmin } = await supabaseAdmin.from("users").select("name").eq("id", targetAdminId).single();
         const targetName = targetAdmin?.name || 'A user';
+        {
+            const snap = await accessSnapshot(targetAdminId, req.user.id);
+            await logAdminAccess({ admin: snap.target, action: "role_changed", actor: snap.actor, detail: { role } });
+        }
 
         const isPromotion = role === 'superadmin';
 
@@ -652,6 +673,11 @@ export const updatePermissions = async (req, res) => {
         if (error) throw error;
 
         await invalidateAdminPermissionCache(adminId);
+        {
+            const snap = await accessSnapshot(adminId, req.user.id);
+            const { updated_at, updated_by, ...changed } = updates;
+            await logAdminAccess({ admin: snap.target, action: "permissions_changed", actor: snap.actor, detail: changed });
+        }
         res.json({ success: true, message: "Permissions updated successfully." });
     } catch (err) {
         console.error("UPDATE PERMISSIONS ERROR:", err);

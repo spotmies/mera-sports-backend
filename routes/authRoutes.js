@@ -1,4 +1,5 @@
 import express from "express";
+import { getInvitePublic, acceptInvite } from "../controllers/adminAccessController.js";
 import {
     checkUserConflict,
     getCurrentUser,
@@ -71,6 +72,8 @@ router.post("/profile-basics", verifyPlayer, saveProfileBasics);
 /* ================= ADMIN AUTH ================= */
 router.post("/register-admin", registerAdmin);
 router.post("/login-admin", loginAdmin);
+router.get("/admin-invite/:token", getInvitePublic);
+router.post("/accept-admin-invite", acceptInvite);
 router.post("/reapply-google-admin", reapplyGoogleAdmin);
 
 /* ================= INSTITUTE HEAD AUTH ================= */

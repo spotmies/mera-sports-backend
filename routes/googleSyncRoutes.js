@@ -181,6 +181,13 @@ router.post('/sync', async (req, res) => {
             });
         }
 
+        if (finalUser.role === 'admin' && finalUser.verification === 'revoked') {
+            return res.status(403).json({
+                error: "Your admin access has been paused. Please contact a super admin.",
+                code: "ADMIN_REVOKED"
+            });
+        }
+
         // 5. Generate Backend Token (consistent with login-admin)
         const backendToken = jwt.sign(
             { id: finalUser.id, role: finalUser.role },

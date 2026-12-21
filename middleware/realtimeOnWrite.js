@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { emitEventChange, emitEventsListChange, emitSeatsChange } from "../services/realtimeService.js";
+import { pingPlayersOfEvent } from "../services/playerMatchesLive.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { WRITE_METHODS, clearReadCache } from "./responseCache.js";
 
@@ -98,7 +99,11 @@ export const realtimeOnWrite = (req, res, next) => {
                 if (rule) {
                     const eventId = await (found ?? find());
                     if (rule[1] === "seats") emitSeatsChange(eventId);
-                    else if (eventId !== null && eventId !== undefined) emitEventChange(eventId, rule[1]);
+                    else if (eventId !== null && eventId !== undefined) {
+                        emitEventChange(eventId, rule[1]);
+                        // The players in this event, on their My Matches page.
+                        if (rule[1] === "play" || rule[1] === "draft") void pingPlayersOfEvent(eventId);
+                    }
                 }
                 if (list) {
                     const [, pattern, action] = list;

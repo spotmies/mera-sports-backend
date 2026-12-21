@@ -181,6 +181,29 @@ export function emitUserEntriesChange(userId) {
     );
 }
 
+/**
+ * Ids of the signed-in players who have a socket open right now, so a score
+ * change only looks up the people who could actually see it.
+ */
+export function connectedUserIds() {
+    const ids = new Set();
+    if (!io) return ids;
+    for (const room of io.sockets.adapter.rooms.keys()) if (room.startsWith("user:")) ids.add(room.slice(5));
+    return ids;
+}
+
+/**
+ * A match this player is in (or the draw it belongs to) changed. Goes only to
+ * that user's private room and carries no data: the My Matches page asks again.
+ */
+export function emitMyMatchesChange(userId, eventId = null) {
+    if (!io || userId === null || userId === undefined || userId === "") return;
+    const id = String(userId);
+    throttled(`user|${id}|matches`, WINDOWS.default, () =>
+        io.to(`user:${id}`).emit("my_matches_changed", { eventId: eventId === null ? null : String(eventId), at: Date.now() })
+    );
+}
+
 /** The list of events changed: one was created, edited or deleted. */
 export function emitEventsListChange(action, eventId = null) {
     if (!io) return;

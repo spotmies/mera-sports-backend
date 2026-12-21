@@ -72,6 +72,9 @@ export const verifyAdmin = async (req, res, next) => {
     // Pending and rejected admins keep a session (the pending screen polls
     // /api/auth/me with it) but may not use any admin endpoint.
     if (account.role === 'admin' && account.verification !== 'verified') {
+        if (account.verification === 'revoked') {
+            return res.status(403).json({ error: "Your admin access has been paused", code: "ADMIN_REVOKED" });
+        }
         return res.status(403).json({ error: "Your admin account is awaiting approval", code: "ADMIN_NOT_APPROVED" });
     }
 

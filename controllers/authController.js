@@ -1581,6 +1581,9 @@ export const loginAdmin = async (req, res) => {
         if (user.role === 'admin' && user.verification === 'rejected') {
             return res.status(403).json({ success: false, code: 'ADMIN_REJECTED', message: "Application rejected." });
         }
+        if (user.role === 'admin' && user.verification === 'revoked') {
+            return res.status(403).json({ success: false, code: 'ADMIN_REVOKED', message: "Your admin access has been paused. Please contact a super admin." });
+        }
 
         // Admin tokens last 30 days for convenience (user can still logout manually)
         const token = jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET, { expiresIn: "30d" });

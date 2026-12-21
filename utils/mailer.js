@@ -236,3 +236,32 @@ export const sendOtpEmail = async (toEmail, otp) => {
         return false;
     }
 };
+
+/** Invitation to become an administrator. */
+export const sendAdminInviteEmail = async (toEmail, { name, link, invitedBy, expiresAt }) => {
+    if (!toEmail) return false;
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
+            <div style="background-color: #4F46E5; padding: 20px; text-align: center; color: white;">
+                <h1 style="margin: 0;">Administrator invitation</h1>
+            </div>
+            <div style="padding: 30px;">
+                <p>Hello <strong>${name}</strong>,</p>
+                <p>${invitedBy || 'A super admin'} has invited you to be an administrator on Sports Paramount.</p>
+                <p style="text-align:center; margin: 28px 0;">
+                    <a href="${link}" style="background:#4F46E5;color:#fff;padding:12px 22px;border-radius:6px;text-decoration:none;font-weight:bold;">Set your password</a>
+                </p>
+                <p style="color:#666;font-size:14px;">This link can be used once and stops working on ${expiresAt}.</p>
+                <p style="color:#999;font-size:12px;">If you were not expecting this, ignore this email.</p>
+            </div>
+        </div>
+    `;
+    try {
+        const { error } = await resend.emails.send({ from: FROM_ADDRESS, to: [toEmail], subject: 'You are invited as an administrator - Sports Paramount', html });
+        if (error) { console.error('Resend error (sendAdminInviteEmail):', error); return false; }
+        return true;
+    } catch (err) {
+        console.error('Error sending admin invite email:', err);
+        return false;
+    }
+};

@@ -41,6 +41,7 @@ import {
     listPlayers
 } from "../controllers/adminPlayerController.js";
 import { getDashboardStatsForRole } from "../controllers/adminDashboardController.js";
+import { inviteAdmin, listInvitations, cancelInvitation, revokeAdmin, restoreAdmin, listAccessLog } from "../controllers/adminAccessController.js";
 import { getCoachEntryReport } from "../controllers/coachEntryReportController.js";
 import {
     approveEntryRefund, listEntryRefunds, markEntryRefunded, rejectEntryRefund, retryEntryRefund
@@ -99,6 +100,12 @@ router.post("/approve-admin/:id", superOnly, approveAdmin);
 router.post("/reject-admin/:id", superOnly, rejectAdmin);
 router.post("/update-admin-role/:id", superOnly, updateAdminRole);
 router.delete("/delete-admin/:id", superOnly, deleteAdmin);
+router.post("/invite-admin", superOnly, inviteAdmin);
+router.get("/admin-invitations", superOnly, listInvitations);
+router.delete("/admin-invitations/:id", superOnly, cancelInvitation);
+router.post("/revoke-admin/:id", superOnly, revokeAdmin);
+router.post("/restore-admin/:id", superOnly, restoreAdmin);
+router.get("/admin-access-log", superOnly, listAccessLog);
 
 /* ================= DASHBOARD ================= */
 router.get("/dashboard-stats", verifyAdmin, getDashboardStatsForRole);
