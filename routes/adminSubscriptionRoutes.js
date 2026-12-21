@@ -5,6 +5,7 @@ import {
     cancelSubscription,
     createPlan,
     createSubscriptionOrder,
+    deletePlan,
     listAdminSubscriptions,
     listPlans,
     mySubscription,
@@ -26,6 +27,7 @@ router.post("/verify", verifyAdmin, verifySubscriptionPayment);
 router.get("/plans", superOnly, listPlans);
 router.post("/plans", superOnly, createPlan);
 router.put("/plans/:id", superOnly, updatePlan);
+router.delete("/plans/:id", superOnly, deletePlan);
 router.get("/admins", superOnly, listAdminSubscriptions);
 router.get("/admins/:adminId/history", superOnly, adminSubscriptionHistory);
 router.post("/admins/:adminId/assign", superOnly, assignSubscription);

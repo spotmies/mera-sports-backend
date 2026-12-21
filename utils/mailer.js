@@ -237,6 +237,33 @@ export const sendOtpEmail = async (toEmail, otp) => {
     }
 };
 
+/** Tells an admin the super admin cancelled their subscription (SP-037). */
+export const sendSubscriptionCancelledEmail = async (toEmail, { name, planName, reason, link }) => {
+    if (!toEmail) return false;
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
+            <div style="background-color: #DC2626; padding: 20px; text-align: center; color: white;">
+                <h1 style="margin: 0;">Subscription cancelled</h1>
+            </div>
+            <div style="padding: 30px;">
+                <p>Hello <strong>${escapeHtml(name || 'Admin')}</strong>,</p>
+                <p>Your <strong>${escapeHtml(planName)}</strong> subscription on Sports Paramount has been cancelled by the super admin.</p>
+                ${reason ? `<div style="background-color: #f9fafb; padding: 15px; border-radius: 6px; margin: 20px 0;"><strong>Reason:</strong> ${escapeHtml(reason)}</div>` : ''}
+                <p>You cannot create new events until you have an active plan. Your existing events keep running.</p>
+                ${link ? `<p style="text-align:center; margin: 28px 0;"><a href="${escapeHtml(link)}" style="background:#4F46E5;color:#fff;padding:12px 22px;border-radius:6px;text-decoration:none;font-weight:bold;">Open My Plan</a></p>` : ''}
+            </div>
+        </div>
+    `;
+    try {
+        const { error } = await resend.emails.send({ from: FROM_ADDRESS, to: [toEmail], subject: 'Your subscription was cancelled - Sports Paramount', html });
+        if (error) { console.error('Resend error (sendSubscriptionCancelledEmail):', error); return false; }
+        return true;
+    } catch (err) {
+        console.error('Error sending subscription cancelled email:', err);
+        return false;
+    }
+};
+
 /** Invitation to become an administrator. */
 export const sendAdminInviteEmail = async (toEmail, { name, link, invitedBy, expiresAt }) => {
     if (!toEmail) return false;

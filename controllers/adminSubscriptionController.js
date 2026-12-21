@@ -3,6 +3,7 @@ import Razorpay from "razorpay";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import {
+    buyRestriction,
     describePeriod,
     endPeriodsAt,
     FEATURE_KEYS,
@@ -18,6 +19,7 @@ import {
 } from "../utils/adminSubscription.js";
 import { invalidateAdminPermissionCache } from "../middleware/rbacMiddleware.js";
 import { formatDateIST } from "../utils/dateFormat.js";
+import { sendSubscriptionCancelledEmail } from "../utils/mailer.js";
 
 // Admin subscriptions (SP-037). Mounted at /api/admin/subscriptions.
 //   Super admin: plans, every admin's plan, assign (offline / free), cancel.
@@ -79,7 +81,10 @@ const readPlanBody = (body, { partial = false } = {}) => {
     }
     if (has("description")) values.description = String(body.description ?? "").trim().slice(0, 1000) || null;
     if (!partial || has("price")) {
-        const price = Number(body.price ?? 0);
+        if (body.price === undefined || body.price === null || String(body.price).trim() === "") {
+            return { error: "Enter the price (use 0 for a free plan)" };
+        }
+        const price = Number(body.price);
         if (!Number.isFinite(price) || price < 0) return { error: "Price must be 0 or more" };
         if (price > 0 && price < 1) return { error: "A paid plan must cost at least ₹1" };
         values.price = Math.round(price * 100) / 100;
@@ -122,7 +127,7 @@ const snapshotOf = (plan) => ({
 // GET /api/admin/subscriptions/plans
 export const listPlans = async (req, res) => {
     try {
-        const { data, error } = await supabaseAdmin.from("subscription_plans").select("*").order("sort_order").order("id");
+        const { data, error } = await supabaseAdmin.from("subscription_plans").select("*").is("deleted_at", null).order("sort_order").order("id");
         if (isMissingTable(error)) return res.status(409).json(NOT_READY);
         if (error) throw error;
         res.json({ success: true, plans: (data || []).map(planOut), features: FEATURE_KEYS.map((key) => ({ key, label: FEATURE_LABELS[key] })) });
@@ -162,6 +167,7 @@ export const updatePlan = async (req, res) => {
             .from("subscription_plans")
             .update({ ...values, updated_at: new Date().toISOString() })
             .eq("id", req.params.id)
+            .is("deleted_at", null)
             .select()
             .maybeSingle();
         if (isMissingTable(error)) return res.status(409).json(NOT_READY);
@@ -171,6 +177,33 @@ export const updatePlan = async (req, res) => {
     } catch (err) {
         console.error("UPDATE PLAN ERROR:", err);
         res.status(500).json({ message: "Failed to update plan" });
+    }
+};
+
+// DELETE /api/admin/subscriptions/plans/:id
+// Hides the plan from every list and stops it being bought or given. The row
+// stays, and nothing in admin_subscriptions is touched, so admins already on
+// the plan keep it (name, price, dates, status, limits) until it expires.
+export const deletePlan = async (req, res) => {
+    try {
+        const { data: plan, error: findError } = await supabaseAdmin
+            .from("subscription_plans").select("id, name, is_public").eq("id", req.params.id).is("deleted_at", null).maybeSingle();
+        if (isMissingTable(findError)) return res.status(409).json(NOT_READY);
+        if (findError) throw findError;
+        if (!plan) return res.status(404).json({ message: "Plan not found" });
+        if (plan.name === "Legacy" && plan.is_public === false) {
+            return res.status(400).json({ message: "The Legacy plan cannot be deleted. It belongs to the admins who joined before subscriptions started. Switch it off instead." });
+        }
+        const now = new Date().toISOString();
+        const { error } = await supabaseAdmin
+            .from("subscription_plans")
+            .update({ deleted_at: now, is_active: false, is_public: false, updated_at: now })
+            .eq("id", plan.id);
+        if (error) throw error;
+        res.json({ success: true });
+    } catch (err) {
+        console.error("DELETE PLAN ERROR:", err);
+        res.status(500).json({ message: "Failed to delete plan" });
     }
 };
 
@@ -282,7 +315,7 @@ export const assignSubscription = async (req, res) => {
             .from("subscription_plans").select("*").eq("id", body.plan_id).maybeSingle();
         if (isMissingTable(planError)) return res.status(409).json(NOT_READY);
         if (planError) throw planError;
-        if (!plan) return res.status(400).json({ message: "Choose a plan" });
+        if (!plan || plan.deleted_at) return res.status(400).json({ message: "Choose a plan" });
         if (!plan.is_active) return res.status(400).json({ message: "This plan is switched off. Switch it on first." });
 
         const amount = source === "free" ? 0 : Number(body.amount ?? plan.price ?? 0);
@@ -348,6 +381,7 @@ export const assignSubscription = async (req, res) => {
 export const cancelSubscription = async (req, res) => {
     try {
         const reason = String(req.body?.reason || "").trim().slice(0, 500);
+        if (!reason) return res.status(400).json({ message: "Enter a reason for cancelling" });
         const { data: row, error } = await supabaseAdmin
             .from("admin_subscriptions").select("*").eq("id", req.params.id).maybeSingle();
         if (isMissingTable(error)) return res.status(409).json(NOT_READY);
@@ -371,6 +405,17 @@ export const cancelSubscription = async (req, res) => {
         if (row.status === "active") {
             await createNotification(row.admin_id, "Subscription cancelled",
                 `Your ${row.plan_name} plan was cancelled by the super admin.${reason ? ` Reason: ${reason}` : ""}`, "warning", "/my-plan");
+            // The in-app bell is switched off on the admin site, so also email the admin.
+            try {
+                const { data: admin } = await supabaseAdmin.from("users").select("name, email").eq("id", row.admin_id).maybeSingle();
+                const appUrl = (process.env.ADMIN_APP_URL || process.env.ADMIN_FRONTEND_URL || "").replace(/\/$/, "");
+                await sendSubscriptionCancelledEmail(admin?.email, {
+                    name: admin?.name, planName: row.plan_name, reason,
+                    link: appUrl ? `${appUrl}/my-plan` : null,
+                });
+            } catch (mailError) {
+                console.error("SUBSCRIPTION CANCEL EMAIL ERROR:", mailError.message || mailError);
+            }
         }
         res.json({ success: true });
     } catch (err) {
@@ -406,7 +451,7 @@ export const mySubscription = async (req, res) => {
 
         const [used, plansResult, historyResult] = await Promise.all([
             state.current ? countEventsInPeriod(state.current.id) : Promise.resolve(null),
-            supabaseAdmin.from("subscription_plans").select("*").eq("is_public", true).eq("is_active", true).gt("price", 0).order("sort_order").order("price"),
+            supabaseAdmin.from("subscription_plans").select("*").eq("is_public", true).eq("is_active", true).is("deleted_at", null).gt("price", 0).order("sort_order").order("price"),
             supabaseAdmin.from("admin_subscriptions").select("*").eq("admin_id", req.user.id).neq("status", "pending").order("created_at", { ascending: false }).limit(20),
         ]);
         if (plansResult.error) throw plansResult.error;
@@ -418,6 +463,7 @@ export const mySubscription = async (req, res) => {
             success: true,
             enabled: true,
             reminder_days: REMINDER_DAYS,
+            buy_restriction: buyRestriction(state),
             current: describePeriod(state.current, used),
             upcoming: state.upcoming.map((row) => describePeriod(row)),
             history: (historyResult.data || []).map((row) => describePeriod(row)),
@@ -439,7 +485,13 @@ export const createSubscriptionOrder = async (req, res) => {
             .from("subscription_plans").select("*").eq("id", req.body?.plan_id).maybeSingle();
         if (isMissingTable(planError)) return res.status(409).json(NOT_READY);
         if (planError) throw planError;
-        if (!plan || !plan.is_public || !plan.is_active) return res.status(400).json({ message: "This plan cannot be bought" });
+        if (!plan || plan.deleted_at || !plan.is_public || !plan.is_active) return res.status(400).json({ message: "This plan cannot be bought" });
+
+        await invalidateSubscriptionCache(req.user.id);
+        const restriction = buyRestriction(await getSubscriptionState(req.user.id));
+        if (restriction && restriction.only_plan_id !== plan.id) {
+            return res.status(409).json({ message: restriction.message, code: "SUBSCRIPTION_ALREADY_ACTIVE" });
+        }
         const price = Number(plan.price || 0);
         if (!(price >= 1)) return res.status(400).json({ message: "This plan cannot be bought online. Contact the super admin." });
 

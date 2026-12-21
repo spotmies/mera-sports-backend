@@ -158,6 +158,29 @@ export const recordEventCreated = async (user, event) => {
     }
 };
 
+/**
+ * What stops an admin buying a plan right now, or null when anything may be
+ * bought. While a plan with an end date is running the admin may only renew
+ * that same plan (the renewal is booked after it); once one is already booked
+ * next, nothing more can be bought. A never-ending plan (Legacy) can be
+ * replaced by any plan.
+ * Returns { only_plan_id, message }; only_plan_id null = nothing at all.
+ */
+export const buyRestriction = (state) => {
+    if (!state || state.missing) return null;
+    if (state.upcoming.length) {
+        return { only_plan_id: null, message: "Your next plan is already booked. You can buy again once it starts." };
+    }
+    const current = state.current;
+    if (current?.ends_at) {
+        return {
+            only_plan_id: current.plan_id ?? null,
+            message: `You are on the ${current.plan_name} plan. You can renew it, or choose another plan after it ends. To change plan sooner, contact the super admin.`,
+        };
+    }
+    return null;
+};
+
 /** The period as the admin panel shows it. */
 export const describePeriod = (period, used = null) => {
     if (!period) return null;
