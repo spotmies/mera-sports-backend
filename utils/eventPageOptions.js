@@ -8,11 +8,23 @@
 //   amenities       { enabled, items: [...], other }
 //   prizeMoney      { enabled, text }
 //   organiser       { enabled, name, contact, logo }
+//   adPlacements    { "<ad slot>": { mode: "none" } | { mode: "pick", ids: [advertisement ids] } }
+//                   this event's own choice for the branding slots in AD_SLOTS; a slot left
+//                   out means automatic (the player site picks from the Advertisements list)
 //   schedule        { enabled }  — turns on the player-side Schedule section; its posts
 //                   (text, image or PDF) are event_news rows with section = 'schedule'
 
 export const ADDRESS_FIELDS = ["flat", "address", "community", "corporate", "institution"];
 export const AMENITIES = ["washroom", "meals", "drinking_water", "parking", "first_aid", "changing_room"];
+
+// Branding slots an event may set for itself, and how many ads each can hold.
+export const AD_SLOTS = {
+    "tournament-header": 1,
+    "tournament-presented": 1,
+    "tournament-offer": 2,
+    "registration-credit": 1,
+};
+const AD_ID = /^[0-9a-f-]{36}$/i;
 
 const LIMITS = { description: 3000, amenitiesOther: 300, prizeMoney: 1000, organiserName: 150, organiserContact: 150 };
 
@@ -64,6 +76,21 @@ export const normalizePageOptions = (input) => {
     }
 
     if (input.schedule?.enabled === true) value.schedule = { enabled: true };
+
+    if (input.adPlacements && typeof input.adPlacements === "object" && !Array.isArray(input.adPlacements)) {
+        const placements = {};
+        for (const [slot, max] of Object.entries(AD_SLOTS)) {
+            const choice = input.adPlacements[slot];
+            if (choice?.mode === "none") {
+                placements[slot] = { mode: "none" };
+            } else if (choice?.mode === "pick") {
+                const ids = [...new Set((Array.isArray(choice.ids) ? choice.ids : []).filter((id) => typeof id === "string" && AD_ID.test(id)))].slice(0, max);
+                if (ids.length === 0) return { error: "Ad placements: choose at least one ad for each slot set to 'Choose ads', or set it back to Automatic" };
+                placements[slot] = { mode: "pick", ids };
+            }
+        }
+        if (Object.keys(placements).length > 0) value.adPlacements = placements;
+    }
 
     if (input.organiser?.enabled === true) {
         const name = text(input.organiser.name, LIMITS.organiserName);
