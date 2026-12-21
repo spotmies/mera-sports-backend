@@ -12,6 +12,7 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { normalizeTime, timeToCs } from "../utils/heatTime.js";
 import { umpireCategoryLabel, flagOwn, memberNames, playsIn } from "../utils/umpireScoring.js";
+import { adminNameOf, heatResultOf, logHeatChange } from "../utils/heatScoreLog.js";
 
 const MARKS = ["DNS", "DNF", "DSQ"];
 const MAX_COURT = 40;
@@ -247,7 +248,11 @@ export const assignHeatUmpire = handle("ASSIGN", async (req, res) => {
     const current = await read(mine().select("*").eq("event_id", eventId).eq("category_key", key).eq("heat_id", heat).maybeSingle());
 
     if (umpireId === null) {
-        if (current) await read(mine().delete().eq("event_id", eventId).eq("category_key", key).eq("heat_id", heat).select("heat_id"));
+        if (current) {
+            await read(mine().delete().eq("event_id", eventId).eq("category_key", key).eq("heat_id", heat).select("heat_id"));
+            const old = await read(supabaseAdmin.from("umpires").select("name").eq("id", current.umpire_id).maybeSingle());
+            await logHeatChange({ eventId, categoryKey: key, heat: heatsOf(await loadRound(eventId, key)).find((h) => String(h.id) === heat) || heat, action: "unassign", by: await adminNameOf(req.user), before: { umpireName: old?.name || "" } });
+        }
         return res.json({ success: true });
     }
     const next = umpireId === undefined ? current?.umpire_id : String(umpireId);
@@ -266,6 +271,14 @@ export const assignHeatUmpire = handle("ASSIGN", async (req, res) => {
     };
     if (current) await read(mine().update(row).eq("event_id", eventId).eq("category_key", key).eq("heat_id", heat).select("heat_id"));
     else await read(mine().insert({ event_id: eventId, category_key: key, heat_id: heat, ...row }).select("heat_id"));
+    if (next !== current?.umpire_id) {
+        const [who, was] = await Promise.all([
+            read(supabaseAdmin.from("umpires").select("name").eq("id", next).maybeSingle()),
+            current ? read(supabaseAdmin.from("umpires").select("name").eq("id", current.umpire_id).maybeSingle()) : null,
+        ]);
+        const round = await loadRound(eventId, key);
+        await logHeatChange({ eventId, categoryKey: key, heat: heatsOf(round).find((h) => String(h.id) === heat) || heat, action: "assign", by: await adminNameOf(req.user), before: was ? { umpireName: was.name || "" } : null, after: { umpireName: who?.name || "" } });
+    }
     res.json({ success: true });
 });
 
@@ -334,6 +347,11 @@ export const umpireHeatReopen = handle("REOPEN", async (req, res) => {
             .eq("event_id", ctx.eventId).eq("category_key", ctx.key).eq("heat_id", ctx.heat);
         return refuse(res, 409, written.error, "CANNOT_REOPEN");
     }
+    await logHeatChange({
+        eventId: ctx.eventId, categoryKey: ctx.key, heat: heatsOf(written.league).find((h) => String(h.id) === ctx.heat) || ctx.heat,
+        action: "umpire_reopen", by: { role: "umpire", id: req.umpire.id, name: req.umpire.name },
+        before: heatResultOf(ctx.league.rules.heats.find((h) => String(h.id) === ctx.heat), ctx.league.participants), after: null,
+    });
     res.json({ success: true, heat: heatView(claimed, written.league, ctx.event) });
 });
 
@@ -433,5 +451,33 @@ export const umpireHeatSubmit = handle("SUBMIT", async (req, res) => {
         supabaseAdmin.from("heat_umpires").update({ draft: null, submitted_at: stamp, updated_at: now() })
             .eq("event_id", ctx.eventId).eq("category_key", ctx.key).eq("heat_id", ctx.heat).select("*")
     );
+    const submitted = heatsOf(written.league).find((h) => String(h.id) === ctx.heat);
+    await logHeatChange({
+        eventId: ctx.eventId, categoryKey: ctx.key, heat: submitted || ctx.heat, action: "umpire_submit",
+        by: { role: "umpire", id: req.umpire.id, name: req.umpire.name },
+        before: null, after: heatResultOf(submitted, ctx.league.participants),
+    });
     res.json({ success: true, heat: heatView(row, written.league, ctx.event) });
+});
+
+// GET /api/admin/events/:id/heat-score-log?categoryKey=&heatId=   Who did what to a heat, newest first.
+export const heatScoreHistory = handle("HISTORY", async (req, res) => {
+    const eventId = await eventIdOf(req, res);
+    if (eventId == null) return;
+    const categoryKey = String(req.query.categoryKey || ""), heatId = String(req.query.heatId || "");
+    if (!categoryKey || !heatId) return refuse(res, 400, "Say which heat.");
+    const { data, error } = await supabaseAdmin.from("heat_score_log").select("*")
+        .eq("event_id", eventId).eq("category_key", categoryKey).eq("heat_id", heatId)
+        .order("created_at", { ascending: false }).limit(200);
+    if (error) {
+        if (missingTable(error)) return res.json({ success: true, log: [], tableMissing: true });
+        throw error;
+    }
+    res.json({
+        success: true,
+        log: (data || []).map((r) => ({
+            id: r.id, action: r.action, by: { role: r.by_role, name: r.by_name },
+            before: r.before, after: r.after, reason: r.reason, at: r.created_at,
+        })),
+    });
 });

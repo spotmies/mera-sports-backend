@@ -113,44 +113,60 @@ const loadEventSlice = async (eventId) => {
     return slice;
 };
 
+/**
+ * Every event the player is in (most recently entered first, up to maxEvents),
+ * each with that player's entries built from the event's published matches.
+ * Returns null when the player does not exist. Events with nothing published
+ * are left out. Shared by My Matches and My History.
+ */
+export const loadPlayerEntries = async (userId, maxEvents, { batch = maxEvents } = {}) => {
+    const { data: user, error: userError } = await supabaseAdmin.from("users").select("id, player_id, mobile").eq("id", userId).maybeSingle();
+    if (userError) throw userError;
+    if (!user) return null;
+
+    const teamIds = await loadTeamIds(user);
+    let query = supabaseAdmin
+        .from("event_registrations")
+        .select("id, registration_no, player_id, team_id, event_id, categories, status, created_at, events ( id, public_id, name, sport, sports, categories, start_date, end_date )")
+        .not("status", "in", INACTIVE_STATUS_FILTER)
+        .order("created_at", { ascending: false });
+    query = teamIds.length > 0
+        ? query.or(`player_id.eq.${userId},team_id.in.(${teamIds.join(",")})`)
+        : query.eq("player_id", userId);
+    const { data: registrations, error: regError } = await query;
+    if (regError) throw regError;
+
+    // One event at a time, most recently entered first.
+    const byEvent = new Map();
+    for (const reg of registrations || []) {
+        const event = Array.isArray(reg.events) ? reg.events[0] : reg.events;
+        if (!event) continue;
+        if (!byEvent.has(event.id)) byEvent.set(event.id, { event, regs: [] });
+        byEvent.get(event.id).regs.push(reg);
+    }
+    const chosen = [...byEvent.values()].slice(0, maxEvents);
+
+    const slices = [];
+    for (let i = 0; i < chosen.length; i += batch) {
+        slices.push(...(await Promise.all(chosen.slice(i, i + batch).map(({ event }) => loadEventSlice(event.id)))));
+    }
+
+    const events = [];
+    chosen.forEach(({ event, regs }, i) => {
+        const { brackets, matches, leagues, liveHeats } = slices[i];
+        if (matches.length === 0 && leagues.length === 0) return;
+        const aliases = buildAliases({ userId, playerCode: user.player_id, registrations: regs });
+        events.push({ event, entries: buildEntries({ event, brackets, matches, leagues, liveHeats: new Set(liveHeats), aliases }) });
+    });
+    return { user, events };
+};
+
 export const getMyMatches = async (req, res) => {
     try {
-        const userId = req.user.id;
-        const { data: user, error: userError } = await supabaseAdmin.from("users").select("id, player_id, mobile").eq("id", userId).maybeSingle();
-        if (userError) throw userError;
-        if (!user) return res.status(404).json({ success: false, message: "Player not found" });
+        const loaded = await loadPlayerEntries(req.user.id, MAX_EVENTS);
+        if (!loaded) return res.status(404).json({ success: false, message: "Player not found" });
 
-        const teamIds = await loadTeamIds(user);
-        let query = supabaseAdmin
-            .from("event_registrations")
-            .select("id, registration_no, player_id, team_id, event_id, categories, status, created_at, events ( id, public_id, name, sport, sports, categories, start_date )")
-            .not("status", "in", INACTIVE_STATUS_FILTER)
-            .order("created_at", { ascending: false });
-        query = teamIds.length > 0
-            ? query.or(`player_id.eq.${userId},team_id.in.(${teamIds.join(",")})`)
-            : query.eq("player_id", userId);
-        const { data: registrations, error: regError } = await query;
-        if (regError) throw regError;
-
-        // One event at a time, most recently entered first.
-        const byEvent = new Map();
-        for (const reg of registrations || []) {
-            const event = Array.isArray(reg.events) ? reg.events[0] : reg.events;
-            if (!event) continue;
-            if (!byEvent.has(event.id)) byEvent.set(event.id, { event, regs: [] });
-            byEvent.get(event.id).regs.push(reg);
-        }
-        const entries = [...byEvent.values()].slice(0, MAX_EVENTS);
-
-        const slices = await Promise.all(entries.map(({ event }) => loadEventSlice(event.id)));
-
-        const all = [];
-        entries.forEach(({ event, regs }, i) => {
-            const { brackets, matches, leagues, liveHeats } = slices[i];
-            if (matches.length === 0 && leagues.length === 0) return;
-            const aliases = buildAliases({ userId, playerCode: user.player_id, registrations: regs });
-            all.push(...buildEntries({ event, brackets, matches, leagues, liveHeats: new Set(liveHeats), aliases }));
-        });
+        const all = loaded.events.flatMap((e) => e.entries);
         const sorted = sortEntries(all);
         const counts = { live: 0, upcoming: 0, finished: 0 };
         for (const e of sorted) counts[e.status.group] += 1;

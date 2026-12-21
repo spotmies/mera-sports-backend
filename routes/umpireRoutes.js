@@ -19,7 +19,7 @@ import {
     umpireCorrect, umpireEventMatches, umpireMatch, umpireOutcome, umpireSaveDraft, umpireSubmit,
 } from "../controllers/umpireScoringController.js";
 import {
-    assignHeatUmpire, listHeatAssignments, umpireHeat, umpireHeatDraft, umpireHeatReopen, umpireHeatSubmit,
+    assignHeatUmpire, heatScoreHistory, listHeatAssignments, umpireHeat, umpireHeatDraft, umpireHeatReopen, umpireHeatSubmit,
 } from "../controllers/umpireHeatController.js";
 import { fromBody, fromParam, fromRow, requireEventAccess } from "../middleware/eventAccess.js";
 import { verifyAdmin } from "../middleware/rbacMiddleware.js";
@@ -39,6 +39,7 @@ adminUmpireRoutes.delete("/events/:id/umpires/:umpireId", verifyAdmin, byEvent, 
 
 adminUmpireRoutes.get("/events/:id/heat-assignments", verifyAdmin, byEvent, listHeatAssignments);
 adminUmpireRoutes.put("/events/:id/heat-assignments", verifyAdmin, byEvent, assignHeatUmpire);
+adminUmpireRoutes.get("/events/:id/heat-score-log", verifyAdmin, byEvent, heatScoreHistory);
 
 // Giving matches to umpires, corrections and history.
 const byMatch = requireEventAccess(fromRow("matches", "matchId"));

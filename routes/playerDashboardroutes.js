@@ -12,6 +12,7 @@ import {
     updateProfile
 } from "../controllers/playerController.js";
 import { getMyMatches } from "../controllers/playerMatchesController.js";
+import { getMyHistory } from "../controllers/playerHistoryController.js";
 import { cancelMyEntry, getMyEntry, replaceMyPlayer } from "../controllers/playerEntryController.js";
 import { acceptRequest, declineRequest, listMyRequests, withdrawRequest } from "../controllers/registrationRequestController.js";
 import { acceptRosterInvitation, declineRosterInvitation, listMemberships, listRosterInvitations } from "../controllers/instituteRosterController.js";
@@ -45,6 +46,7 @@ const router = express.Router();
 router.get("/dashboard", verifyPlayer, getPlayerDashboard);
 // Every match the player is in: live, upcoming, finished, with links to the scoreboards.
 router.get("/my-matches", verifyPlayer, getMyMatches);
+router.get("/my-history", verifyPlayer, getMyHistory);
 // What an event asks a player for: T-shirt size and address details.
 router.get("/events/:eventId/details", verifyPlayer, getEventDetailsForPlayer);
 router.post("/events/:eventId/details", verifyPlayer, saveEventDetailsForPlayer);

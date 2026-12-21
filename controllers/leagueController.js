@@ -1,4 +1,5 @@
 import { carryHeatUmpires, clearHeatDrafts, keepUmpireHeats } from "./umpireHeatController.js";
+import { adminNameOf, diffHeatResults, logHeatChange } from "../utils/heatScoreLog.js";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
 import { invalidateMatchesCache } from "../utils/matchesCache.js";
@@ -321,6 +322,14 @@ export const saveLeagueConfig = async (req, res) => {
         }
         if (isHeatConfig && categoryIdValue && Array.isArray(upsertPayload.rules?.heats)) {
             await carryHeatUmpires(eventId, categoryIdValue, storedHeats, upsertPayload.rules.heats);
+        }
+        // Heat history: what this save changed in the heats' times and places.
+        if (isHeatConfig && categoryIdValue && Array.isArray(upsertPayload.rules?.heats) && req.user?.id) {
+            const changes = diffHeatResults(storedHeats, upsertPayload.rules.heats, cleanedParticipants);
+            if (changes.length) {
+                const by = await adminNameOf(req.user);
+                for (const c of changes) await logHeatChange({ eventId, categoryKey: categoryIdValue, heat: c.heat, action: c.action, by, before: c.before, after: c.after });
+            }
         }
         
         //console.log(`✅ League saved successfully for categoryId=${categoryId}`);
