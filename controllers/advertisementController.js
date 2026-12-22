@@ -2,8 +2,10 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
 
 // What the public site may read. user_id and the other admin-only columns stay out.
-const PUBLIC_COLUMNS =
+const BASE_COLUMNS =
     "id, title, image_url, mobile_image_url, placement, link_url, is_active, brand_name, sport, cta_text, starts_on, ends_on, created_at";
+// Directory profiles also carry an area and a short description (migration 202612221100).
+const PUBLIC_COLUMNS = `${BASE_COLUMNS}, area, description`;
 
 // Ads are ordered by the admin's position (sort_order), then newest first. If the
 // sort_order column has not been added yet, fall back to newest first so the
@@ -47,6 +49,8 @@ const readBrandingFields = (body) => {
             cta_text: cleanText(body.ctaText),
             starts_on: startsOn,
             ends_on: endsOn,
+            // Only a directory profile has these; other slots never write them.
+            ...(body.placement === "directory-profile" ? { area: cleanText(body.area), description: cleanText(body.description) } : {}),
         },
     };
 };
@@ -56,12 +60,15 @@ export const getAdvertisements = async (req, res) => {
         // The player site asks for scope=public: only ads that are switched on and
         // inside their dates, no paging. The admin page reads everything, paged.
         if (req.query.scope === "public") {
-            const { data, error } = await readInOrder((byPosition) =>
+            const readPublic = (columns) => readInOrder((byPosition) =>
                 applyOrder(
-                    supabaseAdmin.from("advertisements").select(PUBLIC_COLUMNS).eq("is_active", true),
+                    supabaseAdmin.from("advertisements").select(columns).eq("is_active", true),
                     byPosition
                 )
             );
+            let { data, error } = await readPublic(PUBLIC_COLUMNS);
+            // Until the directory migration is run, the site keeps working without the two new columns.
+            if (error && /\b(area|description)\b/i.test(error.message || "")) ({ data, error } = await readPublic(BASE_COLUMNS));
             if (error) throw error;
             const today = todayIst();
             const live = (data || []).filter(
