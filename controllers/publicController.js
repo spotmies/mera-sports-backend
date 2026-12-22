@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { cacheGet, cacheSet } from "../config/redisClient.js";
 import { getPublicEventId, resolveEventIdByIdentifier } from "../utils/eventResolver.js";
+import { mastersForEvents, publicMaster } from "../utils/masterEvents.js";
 // The single rule for "which rows belong to this category?" — see utils/categoryKeys.js.
 import { fetchCategoryBracketRows, isUuid } from "../utils/categoryKeys.js";
 import { normalizeTime } from "../utils/heatTime.js";
@@ -145,13 +146,25 @@ export const listPublicEvents = async (_req, res) => {
 
         if (error) throw error;
 
+        // Sub-events carry their master event, so the player site can show one
+        // master card for them. Events with no master get no new field. If
+        // this lookup fails, the list is served as before.
+        let masters = new Map();
+        try {
+            masters = await mastersForEvents((data || []).map((e) => e.id));
+        } catch (masterErr) {
+            console.error("PUBLIC EVENTS LIST MASTER LOOKUP ERROR:", masterErr?.message || masterErr);
+        }
+
         const events = (data || []).map((event) => {
             const publicId = getPublicEventId(event);
             const { id: _internalId, ...rest } = event;
+            const master = masters.get(String(event.id));
             return {
                 ...rest,
                 id: publicId,
                 public_id: publicId,
+                ...(master ? { master: publicMaster(master) } : {}),
             };
         });
 
@@ -211,8 +224,22 @@ export const getSitemapXml = async (_req, res) => {
             return { path: `/events/${publicId}`, priority: "0.7", changefreq: "weekly", lastmod };
         });
 
+        // Master event pages (only masters that have sub-events). Skipped on failure.
+        let masterUrls = [];
+        try {
+            const masters = await mastersForEvents((data || []).map((e) => e.id));
+            const seen = new Set();
+            masters.forEach((m) => {
+                if (seen.has(m.public_id)) return;
+                seen.add(m.public_id);
+                masterUrls.push({ path: `/master-events/${m.public_id}`, priority: "0.7", changefreq: "weekly", lastmod: String(m.created_at || "").slice(0, 10) });
+            });
+        } catch (masterErr) {
+            console.error("SITEMAP MASTER LOOKUP ERROR:", masterErr?.message || masterErr);
+        }
+
         const today = new Date().toISOString().slice(0, 10);
-        const urls = [...STATIC_SITEMAP_PATHS, ...eventUrls];
+        const urls = [...STATIC_SITEMAP_PATHS, ...eventUrls, ...masterUrls];
 
         const body = urls
             .map(({ path, priority, changefreq, lastmod }) => `  <url>

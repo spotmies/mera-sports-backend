@@ -96,11 +96,14 @@ export const requireSuperAdmin = (req, res, next) => {
 //   reports are each gated by it. Superadmins always pass. A missing row means
 //   everything is allowed, matching getMyPermissions.
 // --------------------------------------------------------------------------
-const PERMISSION_KEYS = ["apartments", "advertisements", "broadcast", "reports", "venue_media", "player_profiles"];
+const PERMISSION_KEYS = ["apartments", "advertisements", "broadcast", "reports", "venue_media", "player_profiles", "master_events"];
 // Opt-in: admins never had these, so they stay off until a super admin grants
 // them (a missing row or column counts as off, not as "allowed").
 // player_profiles is the Age & Gender tab (editing a player's DOB/age/gender).
-const OPT_IN_PERMISSION_KEYS =["venue_media", "player_profiles"];
+// master_events: creating master events (item 7), given by the super admin.
+const OPT_IN_PERMISSION_KEYS =["venue_media", "player_profiles", "master_events"];
+// Given only by the super admin, never limited by a subscription plan.
+const NOT_IN_PLANS = new Set(["master_events"]);
 const adminPermissionCacheKey = (id) => `admin:perm:${id}`;
 
 export const invalidateAdminPermissionCache = (adminId) => cacheDel(adminPermissionCacheKey(adminId));
@@ -125,6 +128,7 @@ export const adminHasPermission = async (user, key) => {
     if (permissions.permit === false) return false;
     const granted = OPT_IN_PERMISSION_KEYS.includes(key) ? permissions[key] === true : permissions[key] !== false;
     // Both must say yes: the super admin's switch AND the admin's plan.
+    if (NOT_IN_PLANS.has(key)) return granted;
     return granted && await subscriptionAllowsFeature(user, key);
 };
 

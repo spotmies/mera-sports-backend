@@ -69,7 +69,7 @@ const notifySuperadmins = async (title, message, link = "/subscriptions") => {
 };
 
 /** Checks a plan form. Returns { values } or { error }. */
-const readPlanBody = (body, { partial = false } = {}) => {
+const readPlanBody = (body, { partial = false, keepFree = false } = {}) => {
     const values = {};
     const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
 
@@ -82,11 +82,13 @@ const readPlanBody = (body, { partial = false } = {}) => {
     if (has("description")) values.description = String(body.description ?? "").trim().slice(0, 1000) || null;
     if (!partial || has("price")) {
         if (body.price === undefined || body.price === null || String(body.price).trim() === "") {
-            return { error: "Enter the price (use 0 for a free plan)" };
+            return { error: "Enter the price" };
         }
         const price = Number(body.price);
         if (!Number.isFinite(price) || price < 0) return { error: "Price must be 0 or more" };
-        if (price > 0 && price < 1) return { error: "A paid plan must cost at least ₹1" };
+        // A plan must cost at least ₹1. Only a plan that is already free (Legacy)
+        // may stay at ₹0 when it is edited.
+        if (price < 1 && !(keepFree && price === 0)) return { error: "Price must be at least ₹1" };
         values.price = Math.round(price * 100) / 100;
     }
     if (!partial || has("duration_days")) {
@@ -161,7 +163,9 @@ export const createPlan = async (req, res) => {
 // already exist keep the limits they were sold with.
 export const updatePlan = async (req, res) => {
     try {
-        const { values, error: problem } = readPlanBody(req.body || {}, { partial: true });
+        const { data: existing } = await supabaseAdmin
+            .from("subscription_plans").select("price").eq("id", req.params.id).maybeSingle();
+        const { values, error: problem } = readPlanBody(req.body || {}, { partial: true, keepFree: Number(existing?.price) === 0 });
         if (problem) return res.status(400).json({ message: problem });
         const { data, error } = await supabaseAdmin
             .from("subscription_plans")

@@ -65,6 +65,7 @@ import { fromBody, fromQuery, fromRow, requireEventAccess } from "../middleware/
 import { requirePermission, requireSuperAdmin, verifyAdmin } from "../middleware/rbacMiddleware.js";
 import { categoryScope } from "../middleware/sportCategoryScope.js";
 import { listProfileChanges } from "../controllers/profileChangeController.js";
+import { createMasterEvent, deleteMasterEvent, getMasterEvent, listMasterEvents, updateMasterEvent } from "../controllers/masterEventController.js";
 
 const router = express.Router();
 
@@ -106,6 +107,14 @@ router.delete("/admin-invitations/:id", superOnly, cancelInvitation);
 router.post("/revoke-admin/:id", superOnly, revokeAdmin);
 router.post("/restore-admin/:id", superOnly, restoreAdmin);
 router.get("/admin-access-log", superOnly, listAccessLog);
+
+/* ================= MASTER EVENTS ================= */
+// Super admin, or an admin given the "master_events" permission (checked inside).
+router.get("/master-events", verifyAdmin, listMasterEvents);
+router.get("/master-events/:id", verifyAdmin, getMasterEvent);
+router.post("/master-events", verifyAdmin, createMasterEvent);
+router.put("/master-events/:id", verifyAdmin, updateMasterEvent);
+router.delete("/master-events/:id", verifyAdmin, deleteMasterEvent);
 
 /* ================= DASHBOARD ================= */
 router.get("/dashboard-stats", verifyAdmin, getDashboardStatsForRole);

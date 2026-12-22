@@ -54,6 +54,11 @@ const eventsRoutes = [
     ["PUT", new RegExp(`^/events/${SEG}$`), "updated"],
     ["DELETE", new RegExp(`^/events/${SEG}$`), "deleted"],
     ["PATCH", new RegExp(`^/events/${SEG}/categories/[^/]+/registration$`), "updated"],
+    // Master events change the cards on the events list. No capture group:
+    // a master id is not an event id.
+    ["POST", /^\/admin\/master-events$/, "updated"],
+    ["PUT", /^\/admin\/master-events\/[^/]+$/, "updated"],
+    ["DELETE", /^\/admin\/master-events\/[^/]+$/, "updated"],
 ];
 
 const firstNumber = (...values) => values.find((v) => v !== undefined && v !== null && v !== "");

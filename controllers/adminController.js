@@ -609,7 +609,8 @@ export const getAllPermissions = async (req, res) => {
                 reports: perm ? perm.reports : true,
                 // Opt-in: off unless a super admin turned it on
                 venue_media: perm?.venue_media === true,
-                player_profiles: perm?.player_profiles === true
+                player_profiles: perm?.player_profiles === true,
+                master_events: perm?.master_events === true
             };
         });
 
@@ -628,7 +629,7 @@ export const updatePermissions = async (req, res) => {
         }
 
         const { adminId } = req.params;
-        const { permit, apartments, advertisements, broadcast, reports, venue_media, player_profiles } = req.body;
+        const { permit, apartments, advertisements, broadcast, reports, venue_media, player_profiles, master_events } = req.body;
 
         // Build only the fields that were sent
         const updates = { updated_at: new Date().toISOString(), updated_by: req.user.id };
@@ -639,6 +640,7 @@ export const updatePermissions = async (req, res) => {
         if (reports !== undefined) updates.reports = reports;
         if (venue_media !== undefined) updates.venue_media = venue_media;
         if (player_profiles !== undefined) updates.player_profiles = player_profiles;
+        if (master_events !== undefined) updates.master_events = master_events;
 
         const save = () => supabaseAdmin
             .from("admin_permissions")
@@ -654,6 +656,7 @@ export const updatePermissions = async (req, res) => {
         const OPT_IN_COLUMNS = {
             venue_media: { label: "Venue Media", script: "add_venue_media_permission.sql" },
             player_profiles: { label: "Age & Gender", script: "add_player_profiles_permission.sql" },
+            master_events: { label: "Master Events", script: "db/migrations/202612241000_master_events.sql" },
         };
         const isMissingColumn = (e) => e && (e.code === "42703" || e.code === "PGRST204");
         for (let attempt = 0; attempt < Object.keys(OPT_IN_COLUMNS).length && isMissingColumn(error); attempt++) {
@@ -692,7 +695,7 @@ export const getMyPermissions = async (req, res) => {
         if (req.user.role === 'superadmin') {
             return res.json({
                 success: true,
-                permissions: { permit: true, apartments: true, advertisements: true, broadcast: true, reports: true, venue_media: true, player_profiles: true }
+                permissions: { permit: true, apartments: true, advertisements: true, broadcast: true, reports: true, venue_media: true, player_profiles: true, master_events: true }
             });
         }
 
@@ -715,6 +718,7 @@ export const getMyPermissions = async (req, res) => {
             reports: base.reports,
             venue_media: perm?.venue_media === true,
             player_profiles: perm?.player_profiles === true,
+            master_events: perm?.master_events === true,
         };
 
         // A feature the admin's subscription plan does not include is off too

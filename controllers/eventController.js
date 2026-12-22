@@ -10,6 +10,7 @@ import { uploadBase64 } from "../utils/uploadHelper.js";
 import { normalizePageOptions } from "../utils/eventPageOptions.js";
 import { INACTIVE_STATUS_FILTER, allCategoriesFree, isActiveRegistrationStatus, tallyRegistrationEntries } from "../utils/registrationRules.js";
 import { loadCommunities, normalizeCommunityIds, normalizeInstituteNames, normalizeRestrictionMessage, resolveCommunityNames, validateCommunityIds } from "../utils/communityRestriction.js";
+import { findMaster, isMissingSchema, publicMaster, resolveMasterChoice } from "../utils/masterEvents.js";
 import { MULTI_SPORT_VALUE, baseCategoryId, categoriesError, changeError, isMultiSport, normalizeSports, withSportNames } from "../utils/sportScope.js";
 
 /**
@@ -343,6 +344,14 @@ export const getEventDetails = async (req, res) => {
         if (!eventData) return res.status(404).json({ success: false, message: "Event not found" });
         eventData.public_id = getPublicEventId(eventData);
         const internalEventId = eventData.id;
+        // A sub-event links back to its master event page.
+        if (eventData.master_event_id !== null && eventData.master_event_id !== undefined) {
+            try {
+                eventData.master_event = publicMaster(await findMaster(eventData.master_event_id));
+            } catch (masterErr) {
+                console.error("EVENT DETAIL MASTER LOOKUP ERROR:", masterErr?.message || masterErr);
+            }
+        }
 
         // assigned admins, news and registration stats are independent of each
         // other — fetch them in one parallel batch instead of 3 sequential calls.
@@ -451,6 +460,9 @@ export const createEvent = async (req, res) => {
         // Subscription (SP-037): an admin needs an active plan with an event slot left.
         const subscriptionBlock = await checkCanCreateEvent(req.user);
         if (subscriptionBlock) return res.status(subscriptionBlock.status).json({ message: subscriptionBlock.message, code: subscriptionBlock.code });
+        // Sub-event of a master event: only when the form names one.
+        const masterChoice = await resolveMasterChoice(req.user, req.body, null);
+        if (masterChoice.status) return res.status(masterChoice.status).json({ message: masterChoice.message, code: "MASTER_EVENT_REFUSED" });
         let severalSports = null;
         if (wantsSeveralSports) {
             const { sports, error: sportsError } = normalizeSports(req.body.sports);
@@ -533,7 +545,9 @@ export const createEvent = async (req, res) => {
             // upi_id rides in here: payment settings are open at creation.
             ...pickedFields,
             // Only for multi-sport: a single-sport event never names the `sports` column.
-            ...(severalSports || {})
+            ...(severalSports || {}),
+            // Only for a sub-event: other events never name the column.
+            ...(masterChoice.skip ? {} : { master_event_id: masterChoice.value })
         }).select().single();
 
         if (error) throw error;
@@ -845,6 +859,19 @@ export const updateEvent = async (req, res) => {
         if (sportsRefusal) {
             const { status, ...body } = sportsRefusal;
             return res.status(status).json({ success: false, ...body });
+        }
+        // Master event: only when the form names one (a missing field changes nothing).
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'master_event_id')) {
+            const { data: cur, error: curErr } = await supabaseAdmin.from('events').select('master_event_id').eq('id', id).maybeSingle();
+            if (curErr && !isMissingSchema(curErr)) throw curErr;
+            if (curErr) {
+                // Before the migration: nothing can belong to a master yet.
+                if (req.body.master_event_id) return res.status(503).json({ success: false, message: "Master events need a database update first." });
+            } else {
+                const choice = await resolveMasterChoice(req.user, req.body, cur?.master_event_id ?? null);
+                if (choice.status) return res.status(choice.status).json({ success: false, message: choice.message, code: "MASTER_EVENT_REFUSED" });
+                if (!choice.skip) updates.master_event_id = choice.value;
+            }
         }
 
         const touchesCommunity = ['community_restrictions_enabled', 'allowed_community_ids', 'allowed_community_names', 'allowed_institute_names'].some((k) => updates.hasOwnProperty(k));
