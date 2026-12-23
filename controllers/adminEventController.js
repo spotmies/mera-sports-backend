@@ -596,7 +596,7 @@ const notifyTeamOfStatus = async (teamId, eventName, status, enteredByName = nul
  * then refresh caches and notify. The payer hears once per payment (not once
  * per row); each partner / squad hears about their own entry.
  */
-const applyRegistrationStatus = async (ids, status) => {
+const applyRegistrationStatus = async (ids, status, note = null) => {
     const allIds = await expandToPaymentRows(ids);
     if (allIds.length === 0) return [];
 
@@ -633,7 +633,7 @@ const applyRegistrationStatus = async (ids, status) => {
         createNotification(
             reg.player_id,
             status === "verified" ? "Registration Verified" : "Registration Rejected",
-            `Your registration for ${reg.events?.name} (Reg No: ${reg.registration_no}) was ${status}.`,
+            `Your registration for ${reg.events?.name} (Reg No: ${reg.registration_no}) was ${status}.${status === "rejected" && note ? ` Note: ${note}` : ""}`,
             status === "verified" ? "success" : "error"
         );
         // Approval is what releases the receipt: email + WhatsApp with the PDF
@@ -666,7 +666,8 @@ export const verifyTransaction = async (req, res) => {
 
 export const rejectTransaction = async (req, res) => {
     try {
-        const rows = await applyRegistrationStatus([req.params.id], "rejected");
+        const note = String(req.body?.note || "").trim().slice(0, 500) || null;
+        const rows = await applyRegistrationStatus([req.params.id], "rejected", note);
         res.json({ success: true, message: "Transaction rejected", count: rows.length });
     } catch (err) {
         console.error("REJECT ERROR:", err);
