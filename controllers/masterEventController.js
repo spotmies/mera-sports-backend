@@ -29,6 +29,17 @@ const cleanText = (value, max) => {
     return text || null;
 };
 
+/** True when another master event already has this name (ignoring capitals and spaces at the ends). */
+const nameTaken = async (name, exceptId = null) => {
+    const pattern = String(name).replace(/[\\%_]/g, (c) => `\\${c}`);
+    let query = supabaseAdmin.from("master_events").select("id").ilike("name", pattern).limit(1);
+    if (exceptId) query = query.neq("id", exceptId);
+    const { data, error } = await query;
+    if (error) throw error;
+    return (data || []).length > 0;
+};
+const NAME_TAKEN = "A master event with this name already exists. Please use a different name.";
+
 /** Picks the fields an admin may set. Returns { fields } or { error }. */
 const readFields = async (body, { creating }) => {
     const fields = {};
@@ -36,6 +47,7 @@ const readFields = async (body, { creating }) => {
         if (Object.prototype.hasOwnProperty.call(body || {}, key)) fields[key] = cleanText(body[key], max);
     }
     if ((creating || "name" in fields) && !fields.name) return { error: "Please enter a name for the master event." };
+    if (fields.name && !/\p{L}/u.test(fields.name)) return { error: "The name must contain letters, not only numbers or symbols." };
 
     const banner = body?.banner_image;
     if (typeof banner === "string" && banner.startsWith("data:")) {
@@ -133,6 +145,7 @@ export const createMasterEvent = async (req, res) => {
         if (!(await guardFeature(req, res))) return;
         const { fields, error: fieldError } = await readFields(req.body, { creating: true });
         if (fieldError) return res.status(400).json({ success: false, message: fieldError });
+        if (await nameTaken(fields.name)) return res.status(409).json({ success: false, message: NAME_TAKEN });
         const { data, error } = await supabaseAdmin
             .from("master_events")
             .insert({ ...fields, created_by: req.user.id })
@@ -158,6 +171,7 @@ export const updateMasterEvent = async (req, res) => {
         }
         const { fields, error: fieldError } = await readFields(req.body, { creating: false });
         if (fieldError) return res.status(400).json({ success: false, message: fieldError });
+        if (fields.name && (await nameTaken(fields.name, master.id))) return res.status(409).json({ success: false, message: NAME_TAKEN });
         const { data, error } = await supabaseAdmin
             .from("master_events")
             .update({ ...fields, updated_at: new Date().toISOString() })
