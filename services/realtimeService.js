@@ -1,6 +1,7 @@
 import { Server } from "socket.io";
 import jwt from "jsonwebtoken";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
+import { cacheDel } from "../config/redisClient.js";
 
 /**
  * Socket.IO realtime layer.
@@ -152,6 +153,12 @@ export function emitEventChange(eventId, scope = "play") {
  */
 export function emitSeatsChange(eventId = null) {
     if (!io) return;
+    // The event page (counts, openings) is kept for a minute. Clear it before
+    // pinging, so the refetch the ping causes reads the new numbers, not the old.
+    cacheDel("event:detail:*").catch(() => {}).finally(() => announceSeatsChange(eventId));
+}
+
+function announceSeatsChange(eventId) {
     // Pages that list registrations across all events hear every registration change.
     throttled("all|registrations", WINDOWS.seats, () =>
         io.to(REG_ROOM).emit("registrations_changed", { eventId: eventId === null || eventId === undefined ? null : String(eventId), at: Date.now() })

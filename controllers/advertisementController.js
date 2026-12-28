@@ -10,6 +10,19 @@ const PUBLIC_COLUMNS = `${BASE_COLUMNS}, area, description`;
 // Ads are ordered by the admin's position (sort_order), then newest first. If the
 // sort_order column has not been added yet, fall back to newest first so the
 // site keeps working.
+// An ad made while running the backend on someone's own computer stores a file
+// address that starts with http://localhost:5000. Every other computer, and the
+// live site, can't open that. The file itself is in the shared bucket, so swap
+// the start of the address for this server's own file address when sending ads out.
+const LOCAL_FILE_START = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(?=\/api\/files\/)/i;
+const fixFileUrl = (url) => {
+    const base = (process.env.FILE_BASE_URL || "").replace(/\/+$/, "");
+    return base && typeof url === "string" ? url.replace(LOCAL_FILE_START, base) : url;
+};
+const withUsableImages = (ad) => ({
+    ...ad, image_url: fixFileUrl(ad.image_url), mobile_image_url: fixFileUrl(ad.mobile_image_url),
+});
+
 const readInOrder = async (build) => {
     const result = await build(true);
     if (result.error && /sort_order/i.test(result.error.message || "")) return build(false);
@@ -116,7 +129,7 @@ export const getAdvertisements = async (req, res) => {
             const live = (data || []).filter(
                 (ad) => (!ad.starts_on || ad.starts_on <= today) && (!ad.ends_on || ad.ends_on >= today)
             );
-            return res.json({ success: true, advertisements: live, total_count: live.length });
+            return res.json({ success: true, advertisements: live.map(withUsableImages), total_count: live.length });
         }
 
         const { page, limit } = req.query;
@@ -130,7 +143,7 @@ export const getAdvertisements = async (req, res) => {
             return query;
         });
         if (error) throw error;
-        res.json({ success: true, advertisements: data, total_count: count });
+        res.json({ success: true, advertisements: (data || []).map(withUsableImages), total_count: count });
     } catch (err) { res.status(500).json({ message: "Failed to fetch advertisements" }); }
 };
 
