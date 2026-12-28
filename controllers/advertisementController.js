@@ -32,8 +32,48 @@ const cleanText = (value) => {
     return text ? text : null;
 };
 
+// Every slot the admin can choose (same values as sports-admin-hub/src/lib/adPlacements.ts),
+// and the optional inputs each one uses. Anything else is rejected, never silently moved to "general".
+const SLOT_INPUTS = {
+    "home-presenting": ["cta"],
+    "below-hero": ["sport"],
+    "between-sections": ["sport"],
+    general: ["cta"],
+    "events-banner": ["cta"],
+    "above-footer": [],
+    "tournament-header": ["sport"],
+    "tournament-presented": [],
+    "tournament-offer": ["cta"],
+    "registration-credit": [],
+    "confirmation-offer": ["cta"],
+    "match-header": ["sport", "cta"],
+    "match-offer": ["cta"],
+    "venue-offer": ["cta"],
+    "directory-profile": ["sport", "area", "description", "cta"],
+};
+
+// Slots where only one ad may be ON: switching one ON switches the others of that slot OFF.
+// (The same list is in sports-admin-hub/src/lib/adPlacements.ts as `singleActive`.)
+const SINGLE_ACTIVE_SLOTS = new Set(["events-banner"]);
+
+/** Keeps one ad ON in a single-active slot by switching the slot's other ads OFF. */
+const keepOnlyOneOn = async (slot, keepId) => {
+    if (!SINGLE_ACTIVE_SLOTS.has(slot)) return;
+    const { error } = await supabaseAdmin.from("advertisements")
+        .update({ is_active: false }).eq("placement", slot).neq("id", keepId).eq("is_active", true);
+    if (error) throw error;
+};
+
+/** The slot a request names: "" or missing = general, the older "between" = between-sections. Null if unknown. */
+const readPlacement = (value) => {
+    const raw = typeof value === "string" ? value.trim() : "";
+    const slot = raw === "between" ? "between-sections" : raw || "general";
+    return Object.prototype.hasOwnProperty.call(SLOT_INPUTS, slot) ? slot : null;
+};
+
 /** Reads the branding fields of a create/update request. Returns { error } or { fields }. */
-const readBrandingFields = (body) => {
+const readBrandingFields = (body, slot) => {
+    const uses = SLOT_INPUTS[slot] || [];
     const startsOn = cleanText(body.startsOn);
     const endsOn = cleanText(body.endsOn);
     if ((startsOn && !ISO_DATE.test(startsOn)) || (endsOn && !ISO_DATE.test(endsOn))) {
@@ -45,12 +85,14 @@ const readBrandingFields = (body) => {
     return {
         fields: {
             brand_name: cleanText(body.brandName),
-            sport: cleanText(body.sport),
-            cta_text: cleanText(body.ctaText),
+            // An input the slot does not use is cleared, so a value typed under another
+            // slot cannot stay behind (a stray sport would hide the ad on other sports' pages).
+            sport: uses.includes("sport") ? cleanText(body.sport) : null,
+            cta_text: uses.includes("cta") ? cleanText(body.ctaText) : null,
             starts_on: startsOn,
             ends_on: endsOn,
             // Only a directory profile has these; other slots never write them.
-            ...(body.placement === "directory-profile" ? { area: cleanText(body.area), description: cleanText(body.description) } : {}),
+            ...(slot === "directory-profile" ? { area: cleanText(body.area), description: cleanText(body.description) } : {}),
         },
     };
 };
@@ -94,16 +136,18 @@ export const getAdvertisements = async (req, res) => {
 
 export const createAdvertisement = async (req, res) => {
     try {
-        const { title, image, mobileImage, linkUrl, isActive, placement } = req.body;
+        const { title, image, mobileImage, linkUrl, isActive } = req.body;
         if (!title || !image) return res.status(400).json({ message: "Missing required fields" });
 
-        const branding = readBrandingFields(req.body);
+        const slotName = readPlacement(req.body.placement);
+        if (!slotName) return res.status(400).json({ message: "Choose a valid placement" });
+
+        const branding = readBrandingFields(req.body, slotName);
         if (branding.error) return res.status(400).json({ message: branding.error });
 
         const imageUrl = await uploadBase64(image, 'event-assets', 'ads');
         const mobileImageUrl = mobileImage ? await uploadBase64(mobileImage, 'event-assets', 'ads') : null;
         // A new ad goes to the end of its slot.
-        const slotName = placement || 'general';
         const { data: last } = await supabaseAdmin.from("advertisements")
             .select("sort_order").eq("placement", slotName).order("sort_order", { ascending: false }).limit(1);
         const nextOrder = last && last.length ? (last[0].sort_order || 0) + 1 : 0;
@@ -111,12 +155,13 @@ export const createAdvertisement = async (req, res) => {
             .insert({
                 sort_order: nextOrder,
                 user_id: req.user.id, title, image_url: imageUrl, mobile_image_url: mobileImageUrl,
-                placement: placement || 'general', link_url: linkUrl || null, is_active: isActive,
+                placement: slotName, link_url: linkUrl || null, is_active: isActive,
                 ...branding.fields,
             })
             .select().single();
 
         if (error) throw error;
+        if (data.is_active) await keepOnlyOneOn(slotName, data.id);
         res.json({ success: true, advertisement: data });
     } catch (err) { res.status(500).json({ message: "Failed to create advertisement" }); }
 };
@@ -124,23 +169,42 @@ export const createAdvertisement = async (req, res) => {
 export const updateAdvertisement = async (req, res) => {
     try {
         const { id } = req.params;
-        const { title, image, mobileImage, linkUrl, isActive, placement } = req.body;
+        const { title, image, mobileImage, linkUrl, isActive } = req.body;
         if (!title) return res.status(400).json({ message: "Title is required" });
 
-        const branding = readBrandingFields(req.body);
+        const slotName = readPlacement(req.body.placement);
+        if (!slotName) return res.status(400).json({ message: "Choose a valid placement" });
+
+        const branding = readBrandingFields(req.body, slotName);
         if (branding.error) return res.status(400).json({ message: branding.error });
 
         const imageUrl = await uploadBase64(image, 'event-assets', 'ads'); // uploadBase64 handles if it's not base64
         const mobileImageUrl = mobileImage ? await uploadBase64(mobileImage, 'event-assets', 'ads') : null;
-        const { data, error } = await supabaseAdmin.from("advertisements")
+
+        // An ad moved to another slot goes to the end of that slot (it keeps its place if the slot is unchanged).
+        const { data: current } = await supabaseAdmin.from("advertisements").select("placement").eq("id", id).maybeSingle();
+        const wasIn = current ? readPlacement(current.placement) : null;
+        let order = {};
+        if (current && wasIn !== slotName) {
+            const { data: last } = await supabaseAdmin.from("advertisements")
+                .select("sort_order").eq("placement", slotName).order("sort_order", { ascending: false }).limit(1);
+            order = { sort_order: last && last.length ? (last[0].sort_order || 0) + 1 : 0 };
+        }
+
+        const save = (extra) => supabaseAdmin.from("advertisements")
             .update({
                 title, image_url: imageUrl, mobile_image_url: mobileImageUrl, link_url: linkUrl || null,
-                is_active: isActive, placement: placement || 'general',
-                ...branding.fields,
+                is_active: isActive, placement: slotName,
+                ...branding.fields, ...order, ...extra,
             })
             .eq("id", id).select().single();
+        // Leaving the directory clears its two extra inputs. If the directory migration has
+        // not been run, those columns do not exist, so save without clearing them.
+        let { data, error } = await save(slotName === "directory-profile" ? {} : { area: null, description: null });
+        if (error && /\b(area|description)\b/i.test(error.message || "")) ({ data, error } = await save({}));
 
         if (error) throw error;
+        if (data.is_active) await keepOnlyOneOn(slotName, data.id);
         res.json({ success: true, advertisement: data });
     } catch (err) { res.status(500).json({ message: "Failed to update advertisement" }); }
 };
@@ -158,6 +222,7 @@ export const toggleAdvertisement = async (req, res) => {
         const { isActive } = req.body;
         const { data, error } = await supabaseAdmin.from("advertisements").update({ is_active: isActive }).eq("id", req.params.id).select().single();
         if (error) throw error;
+        if (data.is_active) await keepOnlyOneOn(readPlacement(data.placement), data.id);
         res.json({ success: true, advertisement: data });
     } catch (err) { res.status(500).json({ message: "Failed to update status" }); }
 };

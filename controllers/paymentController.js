@@ -2,6 +2,8 @@ import crypto from "crypto";
 import Razorpay from "razorpay";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
+import { emitSeatsChange } from "../services/realtimeService.js";
+import { clearReadCache } from "../middleware/responseCache.js";
 import { invalidateDashboardForRegistration } from "../utils/dashboardCache.js";
 import { resolveEventByIdentifier, resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { sendRegistrationEmail } from "../utils/mailer.js";
@@ -729,6 +731,18 @@ export const getRazorpayOrderStatus = async (req, res) => {
 };
 
 // POST /api/payment/webhook  (raw body — mounted before express.json in server.js)
+// The webhook is answered before the write-route middleware, so what that middleware
+// does after a payment (clear the read cache, tell the open admin screens to read
+// again) is done here. Never fails the webhook: Razorpay would retry a recorded payment.
+const announceWebhookWrite = async (eventId = null) => {
+    try {
+        await clearReadCache();
+        emitSeatsChange(eventId);
+    } catch (err) {
+        console.warn("Webhook registration ping failed:", err?.message || err);
+    }
+};
+
 export const razorpayWebhook = async (req, res) => {
     // --- Validate secret is configured ---
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -803,11 +817,13 @@ export const razorpayWebhook = async (req, res) => {
             // one Razorpay account).
             if (notes.cartCheckoutId) {
                 await completeCartCheckout({ orderId, paymentId });
+                await announceWebhookWrite();
                 return res.json({ received: true });
             }
             // The same for a coach's / institute's payment for its players.
             if (notes.instituteCheckoutId) {
                 await completeInstituteCheckout({ orderId, paymentId });
+                await announceWebhookWrite();
                 return res.json({ received: true });
             }
 
@@ -851,6 +867,7 @@ export const razorpayWebhook = async (req, res) => {
                     documentUrl: notes.doc || null,
                 });
                 console.log("Webhook fallback: registration created", registrationNo);
+                await announceWebhookWrite(notes.eventId);
 
                 dispatchRegistrationSideEffects({
                     userId: notes.userId,
