@@ -627,18 +627,20 @@ export const createEvent = async (req, res) => {
 
 /**
  * Registrations per category id for one event. A "failed" row is a payment
- * that never completed, so it does not hold a category. Rejected rows do:
- * a super admin can verify one later, and it must still find its category.
+ * that never completed, and a cancelled one can never become active again, so
+ * neither holds a category. Rejected rows do: a super admin can verify one
+ * later, and it must still find its category.
  */
+const RELEASED_STATUSES = ["failed", "cancelled", "canceled", "refunded"];
 const countRegistrationsByCategory = async (eventId) => {
     const counts = {};
     const { data, error } = await supabaseAdmin
         .from("event_registrations")
         .select("categories, status")
-        .eq("event_id", eventId)
-        .neq("status", "failed");
+        .eq("event_id", eventId);
     if (error) throw error;
     for (const reg of data || []) {
+        if (RELEASED_STATUSES.includes(String(reg.status || "").toLowerCase())) continue;
         const cats = Array.isArray(reg.categories) ? reg.categories : reg.categories ? [reg.categories] : [];
         for (const cat of cats) {
             const catId = cat && typeof cat === "object" ? String(cat.id ?? "") : "";

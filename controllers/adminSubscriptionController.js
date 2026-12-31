@@ -37,11 +37,15 @@ const getRazorpay = () => {
     return new Razorpay({ key_id: RAZORPAY_KEY_ID, key_secret: RAZORPAY_KEY_SECRET });
 };
 
+// The plan of the admins who joined before subscriptions started. Always free.
+const isLegacyPlan = (plan) => plan?.name === "Legacy" && plan.is_public === false;
+const planPrice = (plan) => (isLegacyPlan(plan) ? 0 : Number(plan.price || 0));
+
 const planOut = (plan) => ({
     id: plan.id,
     name: plan.name,
     description: plan.description || "",
-    price: Number(plan.price || 0),
+    price: planPrice(plan),
     duration_days: plan.duration_days,
     max_events: plan.max_events,
     features: plan.features,
@@ -164,9 +168,17 @@ export const createPlan = async (req, res) => {
 export const updatePlan = async (req, res) => {
     try {
         const { data: existing } = await supabaseAdmin
-            .from("subscription_plans").select("price").eq("id", req.params.id).maybeSingle();
-        const { values, error: problem } = readPlanBody(req.body || {}, { partial: true, keepFree: Number(existing?.price) === 0 });
+            .from("subscription_plans").select("name, price, is_public").eq("id", req.params.id).maybeSingle();
+        const legacy = isLegacyPlan(existing);
+        const { values, error: problem } = readPlanBody(req.body || {}, { partial: true, keepFree: legacy || Number(existing?.price) === 0 });
         if (problem) return res.status(400).json({ message: problem });
+        if (legacy) {
+            if (values.price > 0) return res.status(400).json({ message: "The Legacy plan is always free. Its price cannot be changed." });
+            // Its name and "not on sale" are what mark it as the free Legacy plan.
+            if (values.name !== undefined && values.name !== existing.name) return res.status(400).json({ message: "The Legacy plan cannot be renamed." });
+            if (values.is_public) return res.status(400).json({ message: "The Legacy plan cannot be put on sale." });
+            values.price = 0;
+        }
         const { data, error } = await supabaseAdmin
             .from("subscription_plans")
             .update({ ...values, updated_at: new Date().toISOString() })
@@ -195,7 +207,7 @@ export const deletePlan = async (req, res) => {
         if (isMissingTable(findError)) return res.status(409).json(NOT_READY);
         if (findError) throw findError;
         if (!plan) return res.status(404).json({ message: "Plan not found" });
-        if (plan.name === "Legacy" && plan.is_public === false) {
+        if (isLegacyPlan(plan)) {
             return res.status(400).json({ message: "The Legacy plan cannot be deleted. It belongs to the admins who joined before subscriptions started. Switch it off instead." });
         }
         const now = new Date().toISOString();
@@ -322,7 +334,7 @@ export const assignSubscription = async (req, res) => {
         if (!plan || plan.deleted_at) return res.status(400).json({ message: "Choose a plan" });
         if (!plan.is_active) return res.status(400).json({ message: "This plan is switched off. Switch it on first." });
 
-        const amount = source === "free" ? 0 : Number(body.amount ?? plan.price ?? 0);
+        const amount = source === "free" ? 0 : Number(body.amount ?? planPrice(plan));
         if (!Number.isFinite(amount) || amount < 0) return res.status(400).json({ message: "Amount must be 0 or more" });
 
         let startsAt;

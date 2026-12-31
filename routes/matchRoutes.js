@@ -14,6 +14,7 @@ import {
     updateRoundSelectedSets
 } from "../controllers/matchController.js";
 import { recordMatchOutcome, undoMatchOutcome } from "../controllers/matchOutcomeController.js";
+import { resetMatchResults } from "../controllers/umpireScoringController.js";
 import { fromBody, fromParam, fromRow, requireEventAccess } from "../middleware/eventAccess.js";
 import { categoryScope, newMatchesScope } from "../middleware/sportCategoryScope.js";
 import { lockFinalize, lockOutcome, lockScore } from "../middleware/umpireLock.js";
@@ -68,6 +69,10 @@ router.post("/bulk", byBulkMatches, newMatchesScope, createMatchesBulk);
 // Finalize all matches in a round (calculate winners and set COMPLETED)
 // POST /api/admin/matches/:eventId/finalize
 router.post("/:eventId/finalize", byEventParam, finalizeGuard, lockFinalize, finalizeRoundMatches);
+
+// Delete knockout results (one match or a whole round) and take the winners out of the next round
+// POST /api/admin/matches/:eventId/reset-results  { matchIds }
+router.post("/:eventId/reset-results", byEventParam, resetMatchResults);
 
 // Update selected sets (Best of N) for a bracket round
 // POST /api/admin/matches/round-sets

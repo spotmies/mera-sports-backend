@@ -20,7 +20,7 @@ const SEG = "([^/]+)";
 const RULES = [
     // scores typed or finalised by the admin
     [new RegExp(`^/admin/matches/(?:generate|generate-league|category)/${SEG}`), "play", "param"],
-    [new RegExp(`^/admin/matches/${SEG}/finalize$`), "play", "param"],
+    [new RegExp(`^/admin/matches/${SEG}/(?:finalize|reset-results)$`), "play", "param"],
     [new RegExp(`^/admin/matches/(${UUID})(?:/(?:score|outcome))?$`), "play", "match"],
     [/^\/admin\/matches(?:\/bulk|\/reorder|\/round-sets\/update)?$/, "play", "body"],
     // draws, groups and heats

@@ -38,6 +38,10 @@ export const matchesCacheKey = (eventId, scope) => `matches:${eventId}:${scope}`
  */
 export const matchesResolveKey = (identifier) => `matches:resolve:${identifier}`;
 
+// Identifier -> internal id, as this server has already looked it up. The internal id of an
+// event never changes, and without this every score save paid two more database calls.
+const resolvedIds = new Map();
+
 /**
  * Drop every cached match payload for an event. Call after ANY write that can
  * change a match row: score, winner, create, update, delete, bracket
@@ -63,7 +67,7 @@ export const invalidateMatchesCache = async (eventIdentifier) => {
 
     await cacheDel(`matches:${raw}:*`);
 
-    let resolved = await cacheGet(matchesResolveKey(raw));
+    let resolved = resolvedIds.get(raw) || await cacheGet(matchesResolveKey(raw));
     if (!resolved) {
         try {
             resolved = await resolveEventIdByIdentifier(raw);
@@ -71,6 +75,7 @@ export const invalidateMatchesCache = async (eventIdentifier) => {
             resolved = null; // never let a cache concern fail the write it follows
         }
     }
+    if (resolved) resolvedIds.set(raw, resolved);
     if (resolved && String(resolved) !== raw) {
         await cacheDel(`matches:${resolved}:*`);
     }

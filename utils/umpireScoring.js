@@ -14,7 +14,7 @@
  * Results are never written here.
  */
 import { supabaseAdmin } from "../config/supabaseClient.js";
-import { entrantId, liveOutcome } from "./matchOutcome.js";
+import { entrantId } from "./matchOutcome.js";
 import { cleanMobileDigits } from "./phone.js";
 
 export const MAX_SCORE = 9999;
@@ -386,15 +386,6 @@ export const scoreText = (score) => {
     return sets.filter((s) => s && (s.player1 !== null || s.player2 !== null)).map((s) => `${s.player1 ?? "-"}-${s.player2 ?? "-"}`).join(", ");
 };
 
-/** Has the match that this one feeds already got a result? */
-export const nextMatchHasResult = async (ctx) => {
-    const next = ctx.found?.match?.winnerTo ? findInBracket(ctx.rounds, ctx.found.match.winnerTo)?.match : null;
-    if (!next) return false;
-    if (next.winner || liveOutcome(next)) return true;
-    const rows = await read(supabaseAdmin.from("matches").select("status").eq("bracket_id", ctx.bracket.id).eq("bracket_match_id", String(next.id)));
-    return (rows || []).some((r) => r.status === "COMPLETED");
-};
-
 // ─── Is the umpire playing in this match? ────────────────────────────────────
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -561,6 +552,8 @@ export const logScore = async ({ row, action, by, before = null, after = null, r
         before,
         after,
         reason,
+        // The same clock as umpire_submitted_at, which it is compared with.
+        created_at: new Date().toISOString(),
     });
     // The result is already saved; a lost history line must not undo it.
     if (error) console.error("MATCH SCORE LOG ERROR:", error.message || error);
@@ -655,4 +648,12 @@ export const restoreAssignments = async (bracketId, eventId, rows) => {
     } catch (err) {
         console.error("UMPIRE RESTORE ASSIGNMENTS ERROR:", err?.message || err);
     }
+};
+
+/** Played, being played, or with a score typed. A walkover the draw gave by itself is not a start. */
+export const hasStarted = (row) => {
+    if (row.status === "COMPLETED") return !row.score?.outcome?.auto;
+    if (row.status === "LIVE") return true;
+    const draft = row.umpire_draft;
+    return Boolean(draft?.winner) || (draft?.sets || []).some((s) => [s?.player1, s?.player2].some((v) => v !== null && v !== undefined && v !== ""));
 };
