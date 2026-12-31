@@ -8,7 +8,7 @@
  * decided and moved to the next round exactly as the admin's Save & lock does.
  *
  * Admin (verifyAdmin + event access): gives matches to umpires on the event's
- * list, sets a court, and corrects a finished result with a reason.
+ * list, sets a court, and corrects a finished result.
  *
  * Every umpire write names the version it was made from (the row's
  * updated_at). A screen that is out of date is refused, never merged.
@@ -731,7 +731,7 @@ const saveBracket = async (bracket) => {
     if (error) throw error;
 };
 
-// POST /api/admin/match-corrections/:matchId  { sets | winner, reason, updatedAt? }
+// POST /api/admin/match-corrections/:matchId  { sets | winner, updatedAt? }
 // Only until the next match has started. Same winner: the score is replaced.
 // Different winner: the old winner is taken out of the next match and the new one put in.
 export const correctMatchResult = handle("CORRECT", async (req, res) => {
@@ -744,7 +744,7 @@ export const correctMatchResult = handle("CORRECT", async (req, res) => {
     await applyCorrection(ctx, req, res, await adminBy(req.user), "admin_correct");
 });
 
-// POST /api/umpire/matches/:matchId/correct  { sets | winner, reason, updatedAt }
+// POST /api/umpire/matches/:matchId/correct  { sets | winner, updatedAt }
 // The umpire fixes a mistake in a result they submitted, by the same rules as the organiser's
 // correction (only until the next match has started). Not once the organiser
 // has corrected it, or for a walkover / retired / disqualified result.
@@ -784,8 +784,8 @@ const winnerIsMovedOn = (ctx) => {
 
 const applyCorrection = async (ctx, req, res, by, action) => {
     const { row } = ctx;
-    const reason = String(req.body?.reason || "").trim();
-    if (reason.length < 5) return refuse(res, 400, "Write the reason for the correction (at least 5 letters).");
+    // Not asked for any more; a page opened before that change may still send one.
+    const reason = String(req.body?.reason || "").trim().slice(0, MAX_REASON) || null;
     if (row.status !== "COMPLETED") return refuse(res, 409, "Only a finished match can be corrected.");
     if (row.score?.outcome) return refuse(res, 409, "This is a walkover, retired or disqualified result. Use Undo on it instead.");
     const notHere = notForUmpires(ctx);
@@ -813,7 +813,7 @@ const applyCorrection = async (ctx, req, res, by, action) => {
         );
         if (!rows?.length) return refuse(res, 409, "This match was changed by someone else. Reload it to see the latest.", "STALE");
         await Promise.all([
-            logScore({ row: rows[0], action, by, before, after: resultOf(rows[0]), reason: reason.slice(0, MAX_REASON) }),
+            logScore({ row: rows[0], action, by, before, after: resultOf(rows[0]), reason }),
             invalidateMatchesCache(row.event_id),
         ]);
         return res.json({ success: true, match: rows[0], winnerChanged });
@@ -879,7 +879,7 @@ const applyCorrection = async (ctx, req, res, by, action) => {
         afterResult(ctx),
     ]);
     await Promise.all([
-        logScore({ row: saved, action, by, before, after: resultOf(saved), reason: reason.slice(0, MAX_REASON) }),
+        logScore({ row: saved, action, by, before, after: resultOf(saved), reason }),
         invalidateMatchesCache(row.event_id),
     ]);
     res.json({ success: true, match: saved, winnerChanged });
