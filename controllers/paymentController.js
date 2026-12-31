@@ -17,7 +17,7 @@ import { completeCartCheckout } from "./cartController.js";
 import { activateSubscriptionOrder } from "./adminSubscriptionController.js";
 import { completeInstituteCheckout } from "./instituteEntryController.js";
 import { uploadBase64 } from "../utils/uploadHelper.js";
-import { acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
+import { acceptsCash, acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
 import { assertCommunityAllowed } from "../utils/communityRestriction.js";
 import { assertRulesAccepted, recordRulesAcceptance, rulesToAccept } from "../utils/rulesAcceptance.js";
 import {
@@ -895,24 +895,52 @@ export const razorpayWebhook = async (req, res) => {
 
 // Letters and digits that are not mistaken for one another when read out.
 const REFERENCE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-export const newQrReference = () => `QR-${Array.from({ length: 8 }, () => REFERENCE_ALPHABET[crypto.randomInt(REFERENCE_ALPHABET.length)]).join("")}`;
+const newReference = (prefix) => `${prefix}-${Array.from({ length: 8 }, () => REFERENCE_ALPHABET[crypto.randomInt(REFERENCE_ALPHABET.length)]).join("")}`;
+
+export const newQrReference = () => newReference("QR");
+export const newCashReference = () => newReference("CASH");
+
+/** The typed cash amount covers exactly the fee: no part payments. */
+export const isFullAmount = (typed, fee) =>
+    String(typed ?? "").trim() !== "" && Math.round(Number(typed) * 100) === Math.round(fee * 100);
+
+// Cash submissions in progress on this server, as for free registrations below:
+// there is no screenshot upload to slow a double click down.
+const cashInFlight = new Set();
 
 // POST /api/payment/submit-manual-payment
+// `method: "cash"`: paid to the organiser in cash. No screenshot; the player
+// types the amount instead, which must be the full fee. Everything else, and
+// the admin's verification, is the same as for a QR payment.
 export const submitManualPayment = async (req, res) => {
+    let inFlightKey = null;
     try {
         const { eventId, amount, transactionId, screenshot, document } = req.body;
+        const cash = req.body.method === "cash";
         const userId = req.user?.id;
 
         if (!userId) return res.status(401).json({ message: "Unauthorized" });
         // `amount` is no longer required: the stored amount is computed here.
-        if (!eventId || entriesFromRequest(req.body).length === 0 || !screenshot) return res.status(400).json({ message: "Missing fields" });
+        if (!eventId || entriesFromRequest(req.body).length === 0 || (!cash && !screenshot)) return res.status(400).json({ message: "Missing fields" });
         if (isStaffRole(req.user.role)) return res.status(403).json({ message: "Admins cannot register." });
 
         const eventForEligibility = await resolveEventByIdentifier(eventId, "*");
         if (!eventForEligibility) return res.status(404).json({ message: "Event not found" });
         const resolvedEventId = eventForEligibility.id;
-        if (!acceptsManual(eventForEligibility.payment_gateway)) {
-            return res.status(400).json({ message: "This event only accepts online payment" });
+        const gateway = eventForEligibility.payment_gateway;
+        if (cash) {
+            if (!acceptsCash(gateway)) return res.status(400).json({ message: "This event does not accept cash payment", code: "NOT_CASH" });
+            const key = `${userId}:${resolvedEventId}`;
+            if (cashInFlight.has(key)) {
+                return res.status(409).json({
+                    message: "Your registration is already being processed. Please wait a moment.",
+                    code: "REGISTRATION_IN_PROGRESS",
+                });
+            }
+            cashInFlight.add(key);
+            inFlightKey = key;
+        } else if (!acceptsManual(gateway)) {
+            return res.status(400).json({ message: acceptsCash(gateway) ? "This event does not accept QR payment" : "This event only accepts online payment" });
         }
 
         // Same rules as the Razorpay path — manual payments must not be a way
@@ -941,20 +969,23 @@ export const submitManualPayment = async (req, res) => {
                 code: "ZERO_AMOUNT_ORDER",
             });
         }
+        if (cash && !isFullAmount(amount, fee)) {
+            return res.status(400).json({ message: `Enter the full entry fee: ₹${fee}.`, code: "AMOUNT_MISMATCH" });
+        }
         if (amount !== undefined && Math.round(Number(amount) * 100) !== Math.round(fee * 100)) {
             // Not rejected: the player has already paid by UPI before submitting,
             // and the admin checks the screenshot against the stored amount.
             console.warn(`[submitManualPayment] client amount ${amount} != server fee ${fee} (user ${userId}, event ${resolvedEventId})`);
         }
 
-        const screenshotUrl = await uploadBase64(screenshot, "event-assets", "payment-proofs");
-        if (!screenshotUrl) return res.status(500).json({ message: "Failed to upload screenshot" });
+        const screenshotUrl = cash ? null : await uploadBase64(screenshot, "event-assets", "payment-proofs");
+        if (!cash && !screenshotUrl) return res.status(500).json({ message: "Failed to upload screenshot" });
 
         const documentUrl = await uploadBase64(document, "event-documents", "user-docs");
 
         // The player's own UPI reference when typed; otherwise one is made, so
         // every QR payment can be told apart on the admin screens.
-        const reference = String(transactionId || "").trim() || newQrReference();
+        const reference = cash ? newCashReference() : String(transactionId || "").trim() || newQrReference();
 
         // Not required here: the player may have paid already. Recorded before
         // the entry so it is dated before it.
@@ -967,9 +998,9 @@ export const submitManualPayment = async (req, res) => {
         // 1. Create Transaction
         const { data: transaction, error: txError } = await supabaseAdmin.from("transactions").insert({
             // Sent from the cart: only used to tag the line for the admin.
-            order_id: `${req.body.source === "cart" ? "MANUAL_CART" : "MANUAL"}_${Date.now()}`,
+            order_id: `${cash ? "CASH" : "MANUAL"}${req.body.source === "cart" ? "_CART" : ""}_${Date.now()}`,
             manual_transaction_id: reference,
-            payment_mode: "manual",
+            payment_mode: cash ? "cash" : "manual",
             screenshot_url: screenshotUrl,
             amount: fee,
             currency: "INR",
@@ -1003,7 +1034,7 @@ export const submitManualPayment = async (req, res) => {
             amount: fee,
             groups,
             paymentId: reference,
-            paymentMode: "manual",
+            paymentMode: cash ? "cash" : "manual",
             status: "Pending Verification",
         });
 
@@ -1012,6 +1043,8 @@ export const submitManualPayment = async (req, res) => {
     } catch (err) {
         console.error("Manual Payment Error:", err);
         res.status(500).json({ message: "Internal Server Error" });
+    } finally {
+        if (inFlightKey) cashInFlight.delete(inFlightKey);
     }
 };
 

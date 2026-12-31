@@ -55,6 +55,7 @@ const listOf = (value) => {
 const methodOf = (tx) => {
     if (!tx) return null;
     if (tx.payment_mode === "razorpay") return "online";
+    if (tx.payment_mode === "cash") return "cash";
     return Number(tx.amount) > 0 ? "qr" : "free";
 };
 

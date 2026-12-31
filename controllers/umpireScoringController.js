@@ -892,7 +892,7 @@ const MAX_RESET = 300;
 // POST /api/admin/matches/:eventId/reset-results  { matchIds }
 // Deletes the results of knockout matches or team ties, one or a whole round: each match can be
 // played again, and its winner leaves the next match. All or nothing, and only while the next
-// round's matches are not created (deleting that round opens it again). The players, umpires and courts stay.
+// round has no scores (team ties: while it is not created). The players, umpires and courts stay.
 export const resetMatchResults = handle("RESET", async (req, res) => {
     const eventId = await resolveEventIdByIdentifier(req.params.eventId);
     const ids = [...new Set((Array.isArray(req.body?.matchIds) ? req.body.matchIds : []).map(String))];
@@ -923,9 +923,12 @@ export const resetMatchResults = handle("RESET", async (req, res) => {
     for (const { row } of contexts) {
         const index = row.status === "COMPLETED" ? rounds.findIndex((r) => r?.name === row.round_name) : -1;
         const next = index >= 0 ? rounds[index + 1]?.name : null;
-        if (next && progress.some((m) => m.round_name === next)) {
-            return refuse(res, 409, `${next} matches are already created. Delete that round first, then this result.`, "NEXT_CREATED");
+        const nextRows = next ? progress.filter((m) => m.round_name === next) : [];
+        // The next round of a team league holds the line-ups of the teams that won.
+        if (first.kind === "tie" && nextRows.length) {
+            return refuse(res, 409, `${next} matches are already created. Reset that round first.`, "NEXT_CREATED");
         }
+        if (nextRows.some(hasStarted)) return refuse(res, 409, `${next} already has scores. Delete those scores first.`, "NEXT_PLAYED");
     }
 
     const own = new Set(rows.map((r) => String(r.bracket_match_id)));

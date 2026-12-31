@@ -23,7 +23,7 @@ import { accountNameOf, hasEntries, hasRoster } from "../utils/instituteAccounts
 import {
     categoryOptions, evaluateSelections, isClosed, loadRosterPlayers, normalizeSelections, playerName,
 } from "../utils/instituteEntries.js";
-import { acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
+import { acceptsCash, acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
 import { generateReceiptPdf, generateReceiptsPdf, receiptFilename } from "../utils/receiptPdf.js";
 import {
     badRequestBody, categoryLabel, categoryParticipants, DEFAULT_CATEGORY_FEE, isTeamMatchType,
@@ -35,7 +35,7 @@ import { uploadBase64 } from "../utils/uploadHelper.js";
 import { approvedAccount } from "./instituteRosterController.js";
 import {
     buildRegistrationRows, dispatchRegistrationSideEffects, invalidateDashboardsFor, loadReceiptDetails,
-    newQrReference, sendPdf,
+    isFullAmount, newCashReference, newQrReference, sendPdf,
 } from "./paymentController.js";
 import { findSameTeam } from "./teamController.js";
 
@@ -58,7 +58,7 @@ const handle = (what, fn) => async (req, res) => {
         // A Razorpay refusal carries a status code and no message.
         if (err?.statusCode && err?.error && !err.message) {
             console.error(`${what} RAZORPAY ERROR:`, err.statusCode, err.error?.description || err.error);
-            return refuse(res, 502, "Online payment could not be started. Please try again, or pay by QR.", "PAYMENT_GATEWAY");
+            return refuse(res, 502, "Online payment could not be started. Please try again, or use another payment method if the event has one.", "PAYMENT_GATEWAY");
         }
         if (err?.statusCode && err.statusCode < 500) return res.status(err.statusCode).json({ success: false, ...badRequestBody(err) });
         console.error(`${what} ERROR:`, err);
@@ -167,6 +167,7 @@ export const quoteEntries = handle("ENTRY QUOTE", async (req, res, account) => {
                 fee: 0,
                 online: acceptsRazorpay(event.payment_gateway),
                 qr: acceptsManual(event.payment_gateway),
+                cash: acceptsCash(event.payment_gateway),
                 rules: rulesToAccept(event),
                 upiId: acceptsManual(event.payment_gateway) ? event.upi_id || null : null,
                 qrImage: acceptsManual(event.payment_gateway) ? event.payment_qr_image || null : null,
@@ -312,6 +313,7 @@ const submitting = new Set();
 /**
  * POST /api/institute/entries/qr
  * { selections (one tournament), screenshot?, reference?, acceptedRules?, documents? }
+ * Cash: { method: "cash", amount } instead of the screenshot; `amount` must be the full fee.
  * A selection totalling ₹0 needs no payment and is confirmed at once.
  */
 export const submitQrEntries = handle("ENTRY QR", async (req, res, account) => {
@@ -327,23 +329,27 @@ export const submitQrEntries = handle("ENTRY QR", async (req, res, account) => {
         if (refuseLines(res, lines, selections)) return;
 
         const event = lines[0].event;
-        if (lines.some((l) => l.event.id !== event.id)) return refuse(res, 400, "A QR payment covers one event at a time.", "ONE_EVENT");
+        if (lines.some((l) => l.event.id !== event.id)) return refuse(res, 400, `A ${req.body?.method === "cash" ? "cash" : "QR"} payment covers one event at a time.`, "ONE_EVENT");
         const total = lines.reduce((sum, l) => sum + l.fee, 0);
         const rules = req.body?.acceptedRules;
         const { screenshot } = req.body || {};
+        const cash = !free && req.body?.method === "cash";
         if (free) assertRulesAccepted(event, rules);
-        else {
-            if (!acceptsManual(event.payment_gateway)) return refuse(res, 400, "This event only accepts online payment", "NOT_QR");
+        else if (cash) {
+            if (!acceptsCash(event.payment_gateway)) return refuse(res, 400, "This event does not accept cash payment", "NOT_CASH");
+            if (!isFullAmount(req.body.amount, total)) return refuse(res, 400, `Enter the full amount: ₹${total}.`, "AMOUNT_MISMATCH");
+        } else {
+            if (!acceptsManual(event.payment_gateway)) return refuse(res, 400, acceptsCash(event.payment_gateway) ? "This event does not accept QR payment" : "This event only accepts online payment", "NOT_QR");
             if (!screenshot) return refuse(res, 400, "Please upload the payment screenshot.", "SCREENSHOT_REQUIRED");
         }
         const plans = plansFrom(lines, selections, req.body?.documents);
 
         let screenshotUrl = null;
-        if (!free) {
+        if (!free && !cash) {
             screenshotUrl = await uploadBase64(screenshot, "event-assets", "payment-proofs");
             if (!screenshotUrl) return refuse(res, 500, "Failed to upload screenshot");
         }
-        const reference = free ? `FREE_${crypto.randomUUID()}` : String(req.body?.reference || "").trim().slice(0, 100) || newQrReference();
+        const reference = free ? `FREE_${crypto.randomUUID()}` : cash ? newCashReference() : String(req.body?.reference || "").trim().slice(0, 100) || newQrReference();
 
         try {
             await recordRulesAcceptance(event, account.id, rules);
@@ -353,9 +359,9 @@ export const submitQrEntries = handle("ENTRY QR", async (req, res, account) => {
         }
 
         const { data: transaction, error: txError } = await supabaseAdmin.from("transactions").insert({
-            order_id: free ? reference : `MANUAL_INST_${Date.now()}`,
+            order_id: free ? reference : `${cash ? "CASH" : "MANUAL"}_INST_${Date.now()}`,
             manual_transaction_id: reference,
-            payment_mode: "manual",
+            payment_mode: cash ? "cash" : "manual",
             ...(screenshotUrl ? { screenshot_url: screenshotUrl } : {}),
             amount: total,
             currency: "INR",
@@ -382,7 +388,7 @@ export const submitQrEntries = handle("ENTRY QR", async (req, res, account) => {
         await afterRecorded({
             account, ...written,
             paymentId: free ? null : reference,
-            paymentMode: "manual",
+            paymentMode: cash ? "cash" : "manual",
             status: free ? "Confirmed" : "Pending Verification",
             kind: free ? "confirmed" : "pending",
         });
@@ -723,7 +729,7 @@ export const getEntries = handle("ENTRIES", async (req, res, account) => {
             id: String(list[0].transaction_id || list[0].id),
             date: tx.created_at || list[0].created_at,
             amount,
-            mode: tx.payment_mode === "razorpay" ? "online" : amount > 0 ? "qr" : "free",
+            mode: tx.payment_mode === "razorpay" ? "online" : tx.payment_mode === "cash" ? "cash" : amount > 0 ? "qr" : "free",
             reference: tx.payment_mode === "razorpay" ? tx.payment_id || null : amount > 0 ? tx.manual_transaction_id || null : null,
             status: statusOf(list),
             registrations,

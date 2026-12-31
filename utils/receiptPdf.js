@@ -92,7 +92,7 @@ const drawReceipt = async (doc, details) => {
         ["Event", eventName || "-"],
         ["Categories", formatCategories(category)],
         ["Amount Paid", `Rs. ${amount ?? 0}`],
-        ["Payment Mode", paymentMode === "razorpay" ? "Online (Razorpay)" : paymentMode === "manual" ? "Manual / UPI Transfer" : "-"],
+        ["Payment Mode", paymentMode === "razorpay" ? "Online (Razorpay)" : paymentMode === "cash" ? "Cash" : paymentMode === "manual" ? "Manual / UPI Transfer" : "-"],
         ["Payment ID", paymentId || "-"],
         ["Date", formatDate(date)],
         ["Status", String(status || "Confirmed")],

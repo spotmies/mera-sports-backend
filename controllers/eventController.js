@@ -248,10 +248,17 @@ const syncEventAdminAssignments = async (eventId, adminIds, assignedBy) => {
 // GET /api/events/list
 export const listEvents = async (req, res) => {
     try {
-        const { created_by, admin_id, page, limit, search, when, today } = req.query;
+        const { created_by, admin_id, page, limit, search, when, today, with_sports } = req.query;
         let query = supabaseAdmin.from('events').select('*', { count: 'exact' }).order('start_date', { ascending: false });
 
-        if (created_by) query = query.eq('created_by', created_by);
+        // with_sports=1: also return every sport used by these events, whatever
+        // the page, so the admin's sport filter is complete.
+        let sportsQuery = with_sports ? supabaseAdmin.from('events').select('sport, sports') : null;
+
+        if (created_by) {
+            query = query.eq('created_by', created_by);
+            sportsQuery = sportsQuery?.eq('created_by', created_by);
+        }
         if (admin_id) {
             const multiAssignedEventIds = await getAssignedEventIdsForAdmin(admin_id);
             const orParts = [`assigned_to.eq.${admin_id}`];
@@ -261,6 +268,7 @@ export const listEvents = async (req, res) => {
             }
 
             query = query.or(orParts.join(','));
+            sportsQuery = sportsQuery?.or(orParts.join(','));
         }
 
         if (search) {
@@ -322,7 +330,19 @@ export const listEvents = async (req, res) => {
                 rejected_registrations_count: tally.rejected,
             };
         });
-        res.json({ success: true, events, total_count: count });
+
+        let sports;
+        if (sportsQuery) {
+            const { data: rows, error: sportsError } = await sportsQuery;
+            // Only the filter needs this: never fail the events list for it.
+            if (sportsError) console.error("Event sports list error:", sportsError);
+            else {
+                const names = (rows || []).flatMap((e) =>
+                    Array.isArray(e.sports) && e.sports.length ? e.sports.map((s) => s?.sport) : [e.sport]);
+                sports = [...new Set(names.map((n) => String(n || '').trim()).filter((n) => n && n !== MULTI_SPORT_VALUE))];
+            }
+        }
+        res.json({ success: true, events, total_count: count, ...(sports ? { sports } : {}) });
     } catch (err) {
         console.error("Fetch Events Error:", err);
         res.status(500).json({ message: "Internal Server Error" });
@@ -474,7 +494,7 @@ export const createEvent = async (req, res) => {
 
         const payment_gateway = paymentGatewayInput ?? "manual";
         if (!PAYMENT_GATEWAYS.includes(payment_gateway)) {
-            return res.status(400).json({ message: "Payment method must be manual, razorpay or both" });
+            return res.status(400).json({ message: "Please choose a valid payment method" });
         }
         // A free event (every category at ₹0) takes no payment, so there is no QR to upload.
         if (acceptsManual(payment_gateway) && !paymentQrInput && !allCategoriesFree(rest.categories)) {
@@ -891,7 +911,7 @@ export const updateEvent = async (req, res) => {
 
         if (isSuperAdmin && (updates.hasOwnProperty('payment_gateway') || updates.hasOwnProperty('payment_qr_image'))) {
             if (updates.hasOwnProperty('payment_gateway') && !PAYMENT_GATEWAYS.includes(updates.payment_gateway)) {
-                return res.status(400).json({ message: "Payment method must be manual, razorpay or both" });
+                return res.status(400).json({ message: "Please choose a valid payment method" });
             }
             const { data: current, error: currentError } = await supabaseAdmin
                 .from('events').select('payment_gateway, payment_qr_image, categories').eq('id', id).maybeSingle();

@@ -443,7 +443,7 @@ const tagCartPayments = async (lines) => {
     }
     return lines.map((line) => {
         const orderId = String(txOf(line).order_id || "");
-        if (orderId.startsWith("MANUAL_CART_")) return { ...line, cart: { total: null } };
+        if (orderId.startsWith("MANUAL_CART_") || orderId.startsWith("CASH_CART_")) return { ...line, cart: { total: null } };
         return totals.has(orderId) ? { ...line, cart: { total: totals.get(orderId) } } : line;
     });
 };

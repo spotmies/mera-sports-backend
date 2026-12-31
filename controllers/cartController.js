@@ -12,7 +12,7 @@ import Razorpay from "razorpay";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { resolveEventByIdentifier } from "../utils/eventResolver.js";
 import { getPublicEventId } from "../utils/eventResolver.js";
-import { acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
+import { acceptsCash, acceptsManual, acceptsRazorpay } from "../utils/paymentGateway.js";
 import { allocateAmount, badRequestBody, categoryLabel, findEventCategory, normalizeEventCategories } from "../utils/registrationRules.js";
 import { categoryClosedReason } from "../utils/registrationWindow.js";
 import { afterEntriesRecorded } from "../utils/entriesRecorded.js";
@@ -34,7 +34,7 @@ const fail = (res, err, what) => {
     // read a 401 as an expired login.
     if (err?.statusCode && err?.error && !err.message) {
         console.error(`${what} RAZORPAY ERROR:`, err.statusCode, err.error?.description || err.error);
-        return refuse(res, 502, "PAYMENT_GATEWAY", "Online payment could not be started. Please try again, or pay by QR.");
+        return refuse(res, 502, "PAYMENT_GATEWAY", "Online payment could not be started. Please try again, or use another payment method if the event has one.");
     }
     if (err?.statusCode && err.statusCode < 500) {
         return res.status(err.statusCode).json({ success: false, ...badRequestBody(err) });
@@ -151,6 +151,7 @@ const readCart = async (userId) => {
             startDate: event.start_date || null,
             online: acceptsRazorpay(event.payment_gateway),
             qr: acceptsManual(event.payment_gateway),
+            cash: acceptsCash(event.payment_gateway),
             rules: rulesToAccept(event),
             details,
             upiId: acceptsManual(event.payment_gateway) ? event.upi_id || null : null,

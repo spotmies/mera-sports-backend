@@ -5,7 +5,7 @@ import { cacheGet, cacheSet } from "../config/redisClient.js";
 import { validateBracketIntegrity } from "../middleware/bracketValidation.js";
 import { resolveEventIdByIdentifier } from "../utils/eventResolver.js";
 import { orderRoundRobinPairs } from "../utils/roundRobinOrder.js";
-import { clearUmpireMarks, hasStarted, restoreAssignments } from "../utils/umpireScoring.js";
+import { clearUmpireMarks, restoreAssignments } from "../utils/umpireScoring.js";
 import {
     MATCHES_CACHE_TTL,
     invalidateMatchesCache,
@@ -2617,7 +2617,7 @@ export const deleteMatch = async (req, res) => {
         // First, verify the match exists
         const { data: existingMatch, error: fetchError } = await supabaseAdmin
             .from('matches')
-            .select('id, status, score, umpire_draft')
+            .select('id')
             .eq('id', matchId)
             .single();
 
@@ -2626,11 +2626,6 @@ export const deleteMatch = async (req, res) => {
                 success: false,
                 message: "Match not found"
             });
-        }
-
-        // Deleting a round: a match scored in the meantime (by an umpire) is kept
-        if (req.query?.unlessStarted && hasStarted(existingMatch)) {
-            return res.status(409).json({ success: false, message: "A match in this round has started. Delete its score first." });
         }
 
         // Delete the match

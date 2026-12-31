@@ -421,7 +421,7 @@ export const playerPaths = {
     "/api/payment/submit-manual-payment": {
         post: {
             tags: ["Payments"],
-            summary: "Submit a manual (UPI screenshot) payment",
+            summary: "Submit a manual (UPI screenshot) or cash payment",
             description: "For events on `payment_method: manual`. Creates a pending transaction an admin then verifies or rejects.",
             security: auth,
             requestBody: jsonBody(
@@ -431,11 +431,12 @@ export const playerPaths = {
                         amount: { type: "number", example: 500 },
                         categories: { type: "array", items: { type: "object", additionalProperties: true } },
                         transactionId: { type: "string", description: "UPI/UTR reference typed by the player.", example: "412345678901" },
-                        screenshot: { type: "string", description: "`data:image/...;base64,...` proof of payment. Required." },
+                        screenshot: { type: "string", description: "`data:image/...;base64,...` proof of payment. Required unless `method` is `cash`." },
+                        method: { type: "string", enum: ["cash"], description: "Paid in cash: no screenshot; `amount` must equal the entry fee." },
                         document: { type: "string", nullable: true, description: "`data:` URL, when the event requires a document." },
                         teamId: { type: "string", format: "uuid", nullable: true },
                     },
-                    ["eventId", "amount", "categories", "screenshot"]
+                    ["eventId", "amount", "categories"]
                 )
             ),
             responses: {
