@@ -319,7 +319,18 @@ export const listEvents = async (req, res) => {
             }
         }
 
+        // Names for the "Sub-event of …" badge. Never fails the list.
+        const masterNames = new Map();
+        const masterIds = [...new Set((data || []).map((e) => e.master_event_id).filter((v) => v !== null && v !== undefined))];
+        if (masterIds.length > 0) {
+            const { data: masters, error: mastersError } = await supabaseAdmin
+                .from("master_events").select("id, name").in("id", masterIds);
+            if (mastersError) console.error("Event master names error:", mastersError);
+            for (const m of masters || []) masterNames.set(String(m.id), m.name);
+        }
+
         const events = (data || []).map((event) => {
+            const masterName = masterNames.get(String(event.master_event_id));
             const tally = tallyRegistrationEntries(rowsByEvent.get(event.id) || []);
             return {
                 ...event,
@@ -328,6 +339,7 @@ export const listEvents = async (req, res) => {
                 event_registrations: [{ count: tally.active }],
                 registrations_count: tally.active,
                 rejected_registrations_count: tally.rejected,
+                ...(masterName ? { master_event_name: masterName } : {}),
             };
         });
 

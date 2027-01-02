@@ -281,15 +281,13 @@ const toAgeNumber = (value) => {
 };
 
 /**
- * A category's age rule: the explicit minAge/ageLimit the admin form saves,
- * else its name. ageRuleSource "manual" means the admin typed the rule (blank =
- * no limit) and the name must not be read — "Combined 80+" is not "80+".
+ * A category's age rule: the explicit minAge/ageLimit the admin form saves. A
+ * blank one is read from the name, so a "U-15" category always stops at 15.
  * Mirrors resolveCategoryAgeRules in the player app.
  */
 export const resolveCategoryAgeRules = (rawCategory, name) => {
     const minAge = toAgeNumber(rawCategory?.minAge);
     const ageLimit = toAgeNumber(rawCategory?.ageLimit);
-    if (rawCategory?.ageRuleSource === "manual") return { minAge, ageLimit };
     const parsed = parseCategoryAgeRules(name);
     return { minAge: minAge ?? parsed.minAge, ageLimit: ageLimit ?? parsed.ageLimit };
 };

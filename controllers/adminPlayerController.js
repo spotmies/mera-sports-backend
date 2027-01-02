@@ -3,6 +3,7 @@ import { withoutPassword } from "../utils/userSanitize.js";
 import { isUuid } from "./bracket/bracketHelpers.js";
 import { calculateAge, resolveAge } from "../utils/age.js";
 import { invalidateDashboardCache } from "../utils/dashboardCache.js";
+import { emitUserEntriesChange } from "../services/realtimeService.js";
 import { normalizeGender } from "../utils/playerProfileFields.js";
 import { withEnteredSports } from "../utils/sportScope.js";
 import { sortBySearchRank } from "../utils/searchRank.js";
@@ -391,6 +392,8 @@ export const updatePlayerProfile = async (req, res) => {
         const touched = new Set([id]);
         (relations || []).forEach((r) => { touched.add(r.head_player_id); touched.add(r.of_player_id); });
         await Promise.allSettled([...touched].map((uid) => invalidateDashboardCache(uid)));
+        // Their open pages read the dashboard again, so the new age shows at once.
+        touched.forEach(emitUserEntriesChange);
 
         res.json({ success: true, player: { ...updated, age: resolveAge(updated) } });
     } catch (err) {
