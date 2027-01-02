@@ -40,7 +40,8 @@ const getRazorpay = () => {
 
 // The plan of the admins who joined before subscriptions started. Always free.
 const isLegacyPlan = (plan) => plan?.name === "Legacy" && plan.is_public === false;
-// The super admin runs at most this many plans; Legacy is not one of them.
+// The super admin runs this many plans; Legacy is not one of them. Plans are
+// only edited, never deleted (deleted_at marks the ones removed before 02/01/2027).
 const MAX_PLANS = 3;
 const planPrice = (plan) => (isLegacyPlan(plan) ? 0 : Number(plan.price || 0));
 
@@ -127,6 +128,17 @@ const readPlanBody = (body, { partial = false, keepFree = false } = {}) => {
     return { values };
 };
 
+/** "Most popular" belongs to one plan: giving it to this one takes it from the others. */
+const keepOnePopular = async (plan) => {
+    if (plan.is_popular !== true) return;
+    const { error } = await supabaseAdmin
+        .from("subscription_plans")
+        .update({ is_popular: false, updated_at: new Date().toISOString() })
+        .eq("is_popular", true)
+        .neq("id", plan.id);
+    if (error) throw error;
+};
+
 const snapshotOf = (plan) => ({
     plan_id: plan.id,
     plan_name: plan.name,
@@ -169,6 +181,7 @@ export const createPlan = async (req, res) => {
             .single();
         if (isMissingTable(error)) return res.status(409).json(NOT_READY);
         if (error) throw error;
+        await keepOnePopular(data);
         res.json({ success: true, plan: planOut(data) });
     } catch (err) {
         console.error("CREATE PLAN ERROR:", err);
@@ -192,6 +205,8 @@ export const updatePlan = async (req, res) => {
             if (values.name !== undefined && values.name !== existing.name) return res.status(400).json({ message: "The Legacy plan cannot be renamed." });
             if (values.is_public) return res.status(400).json({ message: "The Legacy plan cannot be put on sale." });
             values.price = 0;
+            // Not for sale, so it never takes "Most popular" from a plan that is.
+            values.is_popular = false;
         }
         const { data, error } = await supabaseAdmin
             .from("subscription_plans")
@@ -203,37 +218,11 @@ export const updatePlan = async (req, res) => {
         if (isMissingTable(error)) return res.status(409).json(NOT_READY);
         if (error) throw error;
         if (!data) return res.status(404).json({ message: "Plan not found" });
+        await keepOnePopular(data);
         res.json({ success: true, plan: planOut(data) });
     } catch (err) {
         console.error("UPDATE PLAN ERROR:", err);
         res.status(500).json({ message: "Failed to update plan" });
-    }
-};
-
-// DELETE /api/admin/subscriptions/plans/:id
-// Hides the plan from every list and stops it being bought or given. The row
-// stays, and nothing in admin_subscriptions is touched, so admins already on
-// the plan keep it (name, price, dates, status, limits) until it expires.
-export const deletePlan = async (req, res) => {
-    try {
-        const { data: plan, error: findError } = await supabaseAdmin
-            .from("subscription_plans").select("id, name, is_public").eq("id", req.params.id).is("deleted_at", null).maybeSingle();
-        if (isMissingTable(findError)) return res.status(409).json(NOT_READY);
-        if (findError) throw findError;
-        if (!plan) return res.status(404).json({ message: "Plan not found" });
-        if (isLegacyPlan(plan)) {
-            return res.status(400).json({ message: "The Legacy plan cannot be deleted. It belongs to the admins who joined before subscriptions started. Switch it off instead." });
-        }
-        const now = new Date().toISOString();
-        const { error } = await supabaseAdmin
-            .from("subscription_plans")
-            .update({ deleted_at: now, is_active: false, is_public: false, updated_at: now })
-            .eq("id", plan.id);
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (err) {
-        console.error("DELETE PLAN ERROR:", err);
-        res.status(500).json({ message: "Failed to delete plan" });
     }
 };
 
