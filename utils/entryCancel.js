@@ -11,6 +11,7 @@ import { invalidateDashboardForRegistration } from "./dashboardCache.js";
 import { closePendingRequest } from "./pendingRequests.js";
 import { sendRegistrationStatusWhatsApp } from "./whatsapp.js";
 import { loadEntryContext } from "./registrationReplace.js";
+import { isGuestMember } from "./guestMembers.js";
 
 const memberList = (team) => {
     if (Array.isArray(team?.members)) return team.members;
@@ -125,7 +126,7 @@ export const cancelEntry = async ({ reg, event, team = null, actorId, actorName 
 
     await closePendingRequest(reg, { actorId, note: "The entry was cancelled" });
 
-    const memberIds = memberList(team).map((m) => m?.id).filter(Boolean).map(String);
+    const memberIds = memberList(team).filter((m) => !isGuestMember(m)).map((m) => m?.id).filter(Boolean).map(String);
     await Promise.allSettled([
         invalidateDashboardForRegistration({ userId: reg.player_id, teamId: reg.team_id }),
         ...memberIds.map((userId) => invalidateDashboardForRegistration({ userId })),

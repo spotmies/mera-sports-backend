@@ -2,6 +2,7 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { buildCategoryTarget, registrationMatchesCategory } from "./categoryMatching.js";
 import { normalizeGender } from "./playerProfileFields.js";
 import { isMultiSport, sportTitle, withSport } from "./sportScope.js";
+import { guestAsUser, guestKey, isGuestMember } from "./guestMembers.js";
 import { isCategoryDeadlinePassed } from "./registrationWindow.js";
 
 /**
@@ -435,6 +436,7 @@ const fetchUsersForMembers = async (members) => {
     const ids = new Set();
     const codes = new Set();
     for (const m of members) {
+        if (isGuestMember(m)) continue; // no account to look up
         if (isUuid(m?.id)) ids.add(m.id.trim());
         const code = String(m?.player_id ?? "").trim();
         if (code) { codes.add(code); codes.add(code.toUpperCase()); }
@@ -459,7 +461,8 @@ const fetchUsersForMembers = async (members) => {
         if (u.player_id) byCode.set(String(u.player_id).toUpperCase(), u);
     }
     return (m) =>
-        (isUuid(m?.id) && byId.get(m.id.trim()))
+        (isGuestMember(m) && guestAsUser(m))
+        || (isUuid(m?.id) && byId.get(m.id.trim()))
         || (m?.player_id && byCode.get(String(m.player_id).trim().toUpperCase()))
         || null;
 };
@@ -505,7 +508,7 @@ export const loadActiveEventEntries = async (event) => {
     // Members recorded without a uuid have to be resolved to one to compare.
     const allMembers = [...teamsById.values()].flatMap(memberList);
     const resolveMember = await fetchUsersForMembers(allMembers.filter((m) => !isUuid(m?.id)));
-    const memberUserId = (m) => (isUuid(m?.id) ? m.id.trim() : resolveMember(m)?.id || null);
+    const memberUserId = (m) => (isGuestMember(m) ? guestKey(m) : isUuid(m?.id) ? m.id.trim() : resolveMember(m)?.id || null);
 
     const out = [];
     for (const reg of regs || []) {

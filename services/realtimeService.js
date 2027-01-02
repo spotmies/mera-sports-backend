@@ -211,6 +211,17 @@ export function emitMyMatchesChange(userId, eventId = null) {
     );
 }
 
+/**
+ * This admin's subscription changed (given, cancelled or bought). Goes only to
+ * that admin's private room and carries no data: the page asks for the plan again.
+ */
+export function emitSubscriptionChange(adminId) {
+    if (!io || !adminId) return;
+    throttled(`user|${adminId}|subscription`, WINDOWS.default, () =>
+        io.to(`user:${adminId}`).emit("my_subscription_changed", { at: Date.now() })
+    );
+}
+
 /** The list of events changed: one was created, edited or deleted. */
 export function emitEventsListChange(action, eventId = null) {
     if (!io) return;

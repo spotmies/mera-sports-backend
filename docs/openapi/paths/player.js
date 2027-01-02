@@ -216,6 +216,36 @@ export const playerPaths = {
         },
     },
 
+    "/api/teams/players-by-mobile/{mobile}": {
+        get: {
+            tags: ["Teams"],
+            summary: "List the players registered on a mobile number, to add as team members",
+            description: "A family shares one number, so there can be several. An empty list means the number is not registered: the captain may then add the person to the team with a number, name, date of birth and gender (no account is made). Mobile and aadhaar come back masked. Limited to 60 searches in 15 minutes.",
+            security: auth,
+            parameters: [{ name: "mobile", in: "path", required: true, schema: { type: "string", example: "9876543210" } }],
+            responses: {
+                ...okEnvelope("Players on this number.", {
+                    mobile: { type: "string" },
+                    players: {
+                        type: "array",
+                        items: obj({
+                            id: { type: "string", format: "uuid" },
+                            player_id: { type: "string" },
+                            is_self: { type: "boolean" },
+                            name: { type: "string" },
+                            age: { type: "string" },
+                            gender: { type: "string" },
+                            birth_year: { type: "integer" },
+                            mobile: { type: "string", description: "Masked." },
+                            aadhaar: { type: "string", description: "Masked." },
+                        }),
+                    },
+                }),
+                ...errors(400, 401, 429, 500),
+            },
+        },
+    },
+
     "/api/teams/create": {
         post: {
             tags: ["Teams"],
@@ -309,6 +339,7 @@ export const playerPaths = {
                                 teamId: { type: "string", format: "uuid", nullable: true },
                             }, ["categoryId"]),
                         },
+                        detailsLater: { type: "boolean", description: "true = do not refuse a missing T-shirt size / address yet; they are asked on the payment step." },
                     },
                     ["eventId", "entries"]
                 )

@@ -1,6 +1,10 @@
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
-import { INACTIVE_STATUS_FILTER } from "../utils/registrationRules.js";
+import { takeAttempt } from "../utils/attemptLimit.js";
+import { buildGuestMember, isGuestMember, teamForMember, withoutGuestFields } from "../utils/guestMembers.js";
+import { INDIAN_MOBILE_MESSAGE, normalizeIndianMobile } from "../utils/phone.js";
+import { INACTIVE_STATUS_FILTER, resolveBirthYear } from "../utils/registrationRules.js";
+import { findSamePlayer } from "../utils/samePlayer.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (value) => typeof value === "string" && UUID_RE.test(value.trim());
@@ -87,8 +91,10 @@ async function resolveMemberUserIds(members) {
     return resolved;
 }
 
-async function notifyTeamMembers(members, teamName, captainName) {
-    if (!Array.isArray(members) || members.length === 0) return;
+async function notifyTeamMembers(everyone, teamName, captainName) {
+    // Someone without an account has nowhere to be told.
+    const members = Array.isArray(everyone) ? everyone.filter((m) => !isGuestMember(m)) : [];
+    if (members.length === 0) return;
 
     try {
         const resolvedIds = await resolveMemberUserIds(members);
@@ -189,7 +195,7 @@ export const getMyTeams = async (req, res) => {
 
         // Mark each team with the user's role
         const ownTeams = (captainTeams || []).map(t => ({ ...t, user_role: 'captain' }));
-        const addedTeams = memberTeams.map(t => ({ ...t, user_role: 'member' }));
+        const addedTeams = memberTeams.map(t => ({ ...teamForMember(t), user_role: 'member' }));
 
         res.json({ success: true, teams: ownTeams, teams_added_you: addedTeams });
     } catch (err) {
@@ -264,6 +270,68 @@ export const lookupPlayer = async (req, res) => {
     }
 };
 
+// A captain building a big squad stays well under this; it stops one account
+// from walking through numbers to collect names.
+const MOBILE_LOOKUPS = 60;
+const MOBILE_LOOKUP_WINDOW_SECONDS = 15 * 60;
+
+/**
+ * GET /api/teams/players-by-mobile/:mobile
+ * Every player account on one number (a family shares it), for a captain to
+ * pick from. An empty list means the number is not registered. Masked exactly
+ * as in lookupPlayer.
+ */
+export const lookupPlayersByMobile = async (req, res) => {
+    try {
+        const mobile = normalizeIndianMobile(req.params.mobile);
+        if (!mobile) return res.status(400).json({ success: false, code: "INVALID_MOBILE", message: INDIAN_MOBILE_MESSAGE });
+        if (!(await takeAttempt(`team-mobile:${req.user.id}`, MOBILE_LOOKUPS, MOBILE_LOOKUP_WINDOW_SECONDS))) {
+            return res.status(429).json({ success: false, code: "TOO_MANY", message: "Too many searches. Please try again in a few minutes." });
+        }
+        const { data, error } = await supabaseAdmin.from('users')
+            .select('id, first_name, last_name, name, dob, age, gender, mobile, player_id, aadhaar')
+            .eq('role', 'player').eq('mobile', mobile)
+            .order('created_at', { ascending: true });
+        if (error) throw error;
+        const thisYear = new Date().getFullYear();
+        res.json({
+            success: true,
+            mobile,
+            players: (data || []).filter((p) => p.player_id).map((p) => {
+                const birthYear = resolveBirthYear(p, thisYear);
+                return {
+                    id: p.id,
+                    player_id: p.player_id,
+                    is_self: p.id === req.user.id,
+                    name: `${p.first_name || ""} ${p.last_name || ""}`.trim() || p.name || p.player_id,
+                    age: p.dob ? String(new Date(Date.now() - new Date(p.dob).getTime()).getUTCFullYear() - 1970) : p.age ? String(p.age) : "",
+                    gender: p.gender || null,
+                    birth_year: birthYear,
+                    mobile: maskTail(p.mobile),
+                    aadhaar: maskTail(p.aadhaar, 4, "-"),
+                };
+            }),
+        });
+    } catch (err) {
+        console.error("Players By Mobile Error:", err);
+        res.status(500).json({ success: false, message: "Lookup failed" });
+    }
+};
+
+/** A valid guest, or the reason: bad details, or the person does have an account. */
+const resolveGuest = async (input) => {
+    const built = buildGuestMember(input);
+    if (built.error) return built;
+    const existing = await findSamePlayer(built.member.guest_mobile, built.member.name);
+    if (existing) {
+        return {
+            code: "HAS_ACCOUNT",
+            error: `${built.member.name} is already registered on this number${existing.player_id ? ` (${existing.player_id})` : ""}. Choose them from the list instead.`,
+        };
+    }
+    return built;
+};
+
 /**
  * The captain is always part of the team implicitly, so a member list must not
  * contain them (or the same player twice). Returns an error message, or null.
@@ -298,6 +366,7 @@ const resolveTeamMembers = async (members, captainId) => {
     const ids = new Set();
     const codes = new Set();
     for (const m of list) {
+        if (isGuestMember(m)) continue;
         if (isUuid(m?.id)) ids.add(m.id.trim());
         const code = String(m?.player_id ?? "").trim();
         if (code) { codes.add(code); codes.add(code.toUpperCase()); }
@@ -320,6 +389,14 @@ const resolveTeamMembers = async (members, captainId) => {
     const seen = new Set();
     const resolved = [];
     for (const m of list) {
+        if (isGuestMember(m)) {
+            const guest = await resolveGuest(m);
+            if (guest.error) return { error: guest.error };
+            if (seen.has(guest.member.id)) return { error: "The same player is added more than once." };
+            seen.add(guest.member.id);
+            resolved.push(guest.member);
+            continue;
+        }
         const user = (isUuid(m?.id) && byId.get(m.id.trim()))
             || (m?.player_id && byCode.get(String(m.player_id).trim().toUpperCase()))
             || null;
@@ -329,7 +406,7 @@ const resolveTeamMembers = async (members, captainId) => {
         if (seen.has(String(user.id))) return { error: "The same player is added more than once." };
         seen.add(String(user.id));
         const name = `${user.first_name || ""} ${user.last_name || ""}`.trim() || user.name || m?.name || "";
-        resolved.push({ ...m, id: user.id, player_id: user.player_id, name });
+        resolved.push({ ...withoutGuestFields(m), id: user.id, player_id: user.player_id, name });
     }
     return { members: resolved };
 };
@@ -421,7 +498,10 @@ export const isAutoTeamName = (teamName, captainName, members) => {
 /** Who is on a roster, order-insensitive: sorted uuid / player-code keys. */
 const memberKeySet = (members) =>
     (Array.isArray(members) ? members : [])
-        .map((m) => String(m?.id || m?.player_id || m?.mobile || m?.name || "").trim().toLowerCase())
+        // Someone without an account is also their date of birth and gender:
+        // typing them in again with others is a change of player.
+        .map((m) => String(m?.id || m?.player_id || m?.mobile || m?.name || "").trim().toLowerCase()
+            + (isGuestMember(m) ? `|${m.dob}|${m.gender}` : ""))
         .filter(Boolean)
         .sort();
 
@@ -466,11 +546,16 @@ export const updateTeam = async (req, res) => {
         const memberError = validateTeamMembers(nextMembers, userId);
         if (memberError) return res.status(400).json({ success: false, message: memberError });
 
+        // Members without an account: one already on the team is kept exactly as
+        // stored, one typed in now carries no id and is checked below.
+        const storedGuests = new Map((team.members || []).filter(isGuestMember).map((m) => [String(m.id), m]));
+        nextMembers = nextMembers.map((m) => storedGuests.get(String(m?.id)) || (isGuestMember(m) ? { ...m, id: undefined } : withoutGuestFields(m)));
+
         // Only the players being added are looked up: members already on the
         // team (some old ones are known by mobile number alone) stay as they are.
         const onTeam = new Set((team.members || []).flatMap((m) => [m?.id, m?.player_id, m?.mobile])
             .filter(Boolean).map((v) => String(v).trim().toUpperCase()));
-        const isNewMember = (m) => ![m?.id, m?.player_id, m?.mobile].filter(Boolean)
+        const isNewMember = (m) => isGuestMember(m) ? !storedGuests.has(String(m.id)) : ![m?.id, m?.player_id, m?.mobile].filter(Boolean)
             .some((v) => onTeam.has(String(v).trim().toUpperCase()));
         const additions = nextMembers.filter(isNewMember);
         if (additions.length > 0) {
@@ -478,6 +563,8 @@ export const updateTeam = async (req, res) => {
             if (checked.error) return res.status(400).json({ success: false, message: checked.error });
             const real = new Map(additions.map((m, i) => [m, checked.members[i]]));
             nextMembers = nextMembers.map((m) => real.get(m) || m);
+            const repeated = validateTeamMembers(nextMembers, userId);
+            if (repeated) return res.status(400).json({ success: false, message: repeated });
         }
 
         // Roster lock: a registered pair/squad is who was entered and paid for.

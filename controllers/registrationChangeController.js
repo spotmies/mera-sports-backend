@@ -3,7 +3,8 @@ import { createNotification } from "../services/notificationService.js";
 import { invalidateDashboardForRegistration } from "../utils/dashboardCache.js";
 import { closePendingRequest } from "../utils/pendingRequests.js";
 import { badRequestBody, isUuid } from "../utils/registrationRules.js";
-import { assertCanReplace, assertCanReplaceInTeam, playerSummary } from "../utils/registrationReplace.js";
+import { guestAsUser, guestByName, isGuestMember } from "../utils/guestMembers.js";
+import { assertCanReplace, assertCanReplaceInTeam, memberListOf, playerSummary } from "../utils/registrationReplace.js";
 import { sendRegistrationStatusWhatsApp } from "../utils/whatsapp.js";
 import { pendingRequestOf } from "./registrationRequestController.js";
 import { autoTeamName, isAutoTeamName } from "./teamController.js";
@@ -31,6 +32,15 @@ export const findPlayer = async (key) => {
         .from("users").select(USER_FIELDS).in("player_id", [value, value.toUpperCase()]).limit(1);
     if (error) throw error;
     return (data || [])[0] || null;
+};
+
+/** The player being replaced when they have no account: by their id on the team, or by name from a saved request. */
+const guestOnTeam = (team, { oldPlayerId, oldGuestName } = {}) => {
+    const members = memberListOf(team);
+    const guest = oldPlayerId
+        ? members.find((m) => isGuestMember(m) && String(m.id) === String(oldPlayerId))
+        : guestByName(members, oldGuestName);
+    return guest ? { ...guestAsUser(guest), id: guest.id } : null;
 };
 
 const nameOf = (u) => `${u?.first_name || ""} ${u?.last_name || ""}`.trim() || "A player";
@@ -216,18 +226,19 @@ export async function replaceSingles({ req, res, reg, event, newUser, reason, dr
  * this entry is pointed at a COPY of the team with the new player in it.
  */
 export async function replaceInTeam({ req, res, reg, event, newUser, reason, dryRun, byPlayer = false, warning = null }) {
-    const [{ data: team, error: teamError }, oldUser] = await Promise.all([
+    const [{ data: team, error: teamError }, oldAccount] = await Promise.all([
         supabaseAdmin.from("player_teams").select("*").eq("id", reg.team_id).maybeSingle(),
         findPlayer(req.body?.oldPlayerId),
     ]);
     if (teamError) throw teamError;
+    const oldUser = oldAccount || guestOnTeam(team, req.body);
 
     const plan = await assertCanReplaceInTeam({ reg, event, team, oldUser, newUser });
     const { cat, label, role, isCaptain, nextMembers } = plan;
 
     // A captain sees who is who, but not another player's mobile or birth date.
     const describe = (u) => {
-        const full = playerSummary(u);
+        const full = { ...playerSummary(u), ...(u.guest ? { registered: false } : {}) };
         return byPlayer ? { playerId: full.playerId, name: full.name, gender: full.gender } : full;
     };
     const summary = {
@@ -273,7 +284,8 @@ export async function replaceInTeam({ req, res, reg, event, newUser, reason, dry
             registration_no: reg.registration_no,
             category_id: String(cat.id),
             category_label: label,
-            from_player_id: oldUser.id,
+            // No account to point at when the player was never registered.
+            from_player_id: oldUser.guest ? null : oldUser.id,
             from_player_name: summary.from.name,
             from_player_code: summary.from.playerId,
             to_player_id: newUser.id,
@@ -336,19 +348,19 @@ export async function replaceInTeam({ req, res, reg, event, newUser, reason, dry
             "success",
             "/dashboard?tab=events"
         ),
-        createNotification(
+        ...(oldUser.guest ? [] : [createNotification(
             oldUser.id,
             "You were replaced in an entry",
             `You were replaced by ${summary.to.name} in "${team.team_name}" for ${eventName} (${label}, registration number ${reg.registration_no}) by ${actor}.`,
             "warning",
             "/dashboard?tab=events"
-        ),
+        )]),
     ];
     // The rest of the entry hears that their team mate changed.
     // (Including the captain who asked: it happens when the new player accepts.)
     const others = new Set([
         ...(isCaptain ? [] : [String(reg.player_id)]),
-        ...nextMembers.map((m) => (m?.id ? String(m.id) : null)).filter(Boolean),
+        ...nextMembers.map((m) => (m?.id && !isGuestMember(m) ? String(m.id) : null)).filter(Boolean),
     ]);
     others.delete(String(newUser.id));
     for (const userId of others) {

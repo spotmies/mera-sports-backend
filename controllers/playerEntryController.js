@@ -17,6 +17,7 @@ import { supabaseAdmin } from "../config/supabaseClient.js";
 import { cancelEntry } from "../utils/entryCancel.js";
 import { isAccountEntry } from "../utils/enteredBy.js";
 import { badRequestBody } from "../utils/registrationRules.js";
+import { guestAsUser, guestByName, isGuestMember } from "../utils/guestMembers.js";
 import { assertCanReplace, assertCanReplaceInTeam, loadEntryContext } from "../utils/registrationReplace.js";
 import { findPlayer } from "./registrationChangeController.js";
 import { createRequest, nameOf, pendingRequestOf } from "./registrationRequestController.js";
@@ -106,6 +107,7 @@ export const getMyEntry = async (req, res) => {
             key: String(m?.id || m?.player_id || ""),
             name: m?.name || m?.player_id || "Player",
             playerId: m?.player_id || null,
+            ...(isGuestMember(m) ? { registered: false } : {}),
         }));
 
         res.json({
@@ -147,11 +149,22 @@ export const replaceMyPlayer = async (req, res) => {
         const { reg, event, team } = loaded;
         if (isAccountEntry(reg)) return refuseAccountEntry(res, reg);
 
-        const [oldUser, newUser] = await Promise.all([
+        const [oldAccount, newUser] = await Promise.all([
             findPlayer(reg.team_id ? req.body?.oldPlayerId : reg.player_id),
             // Players are added by Player ID, as when building a team.
             findPlayer(req.body?.newPlayerId),
         ]);
+        const guest = oldAccount || !reg.team_id ? null
+            : memberList(team).find((m) => isGuestMember(m) && String(m.id) === String(req.body?.oldPlayerId));
+        // The request remembers someone without an account by name only.
+        if (guest && !guestByName(memberList(team), guest.name)) {
+            return res.status(400).json({
+                success: false,
+                code: "SAME_NAME",
+                message: `Two unregistered players on this team are called ${guest.name}. Ask the organiser to make this change.`,
+            });
+        }
+        const oldUser = oldAccount || (guest ? { ...guestAsUser(guest), id: guest.id } : null);
         let label;
         if (reg.team_id) {
             if (oldUser && String(oldUser.id) === String(reg.player_id)) {

@@ -232,7 +232,7 @@ export const assertCanReplace = async ({ reg, event, newUser }) => {
     return { entry: context.entry, cat: context.cat, label: context.label };
 };
 
-const memberListOf = (team) => {
+export const memberListOf = (team) => {
     if (Array.isArray(team?.members)) return team.members;
     if (typeof team?.members === "string") {
         try { return JSON.parse(team.members); } catch { return []; }

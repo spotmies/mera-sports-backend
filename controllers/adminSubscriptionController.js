@@ -2,6 +2,7 @@ import crypto from "crypto";
 import Razorpay from "razorpay";
 import { supabaseAdmin } from "../config/supabaseClient.js";
 import { createNotification } from "../services/notificationService.js";
+import { emitSubscriptionChange } from "../services/realtimeService.js";
 import {
     buyRestriction,
     describePeriod,
@@ -39,6 +40,8 @@ const getRazorpay = () => {
 
 // The plan of the admins who joined before subscriptions started. Always free.
 const isLegacyPlan = (plan) => plan?.name === "Legacy" && plan.is_public === false;
+// The super admin runs at most this many plans; Legacy is not one of them.
+const MAX_PLANS = 3;
 const planPrice = (plan) => (isLegacyPlan(plan) ? 0 : Number(plan.price || 0));
 
 const planOut = (plan) => ({
@@ -57,11 +60,15 @@ const planOut = (plan) => ({
     updated_at: plan.updated_at,
 });
 
-const changedAfterSaving = (adminId) => Promise.all([
-    invalidateSubscriptionCache(adminId),
-    // getMyPermissions / requirePermission read the plan through this cache too.
-    invalidateAdminPermissionCache(adminId),
-]);
+const changedAfterSaving = async (adminId) => {
+    await Promise.all([
+        invalidateSubscriptionCache(adminId),
+        // getMyPermissions / requirePermission read the plan through this cache too.
+        invalidateAdminPermissionCache(adminId),
+    ]);
+    // After the caches are cleared, so the refetch this causes reads the new plan.
+    emitSubscriptionChange(adminId);
+};
 
 const notifySuperadmins = async (title, message, link = "/subscriptions") => {
     try {
@@ -148,6 +155,13 @@ export const createPlan = async (req, res) => {
     try {
         const { values, error: problem } = readPlanBody(req.body || {});
         if (problem) return res.status(400).json({ message: problem });
+        const { data: existing, error: existingError } = await supabaseAdmin
+            .from("subscription_plans").select("name, is_public").is("deleted_at", null);
+        if (isMissingTable(existingError)) return res.status(409).json(NOT_READY);
+        if (existingError) throw existingError;
+        if ((existing || []).filter((plan) => !isLegacyPlan(plan)).length >= MAX_PLANS) {
+            return res.status(400).json({ message: `There can be only ${MAX_PLANS} plans. Edit one of them instead.` });
+        }
         const { data, error } = await supabaseAdmin
             .from("subscription_plans")
             .insert({ ...values, created_by: req.user.id })
@@ -332,6 +346,7 @@ export const assignSubscription = async (req, res) => {
         if (isMissingTable(planError)) return res.status(409).json(NOT_READY);
         if (planError) throw planError;
         if (!plan || plan.deleted_at) return res.status(400).json({ message: "Choose a plan" });
+        if (isLegacyPlan(plan)) return res.status(400).json({ message: "The Legacy plan is only for admins who joined before subscriptions started. Choose another plan." });
         if (!plan.is_active) return res.status(400).json({ message: "This plan is switched off. Switch it on first." });
 
         const amount = source === "free" ? 0 : Number(body.amount ?? planPrice(plan));
@@ -462,6 +477,8 @@ export const mySubscription = async (req, res) => {
     try {
         if (req.user.role === "superadmin") return res.json({ success: true, unlimited: true });
 
+        // This page must show the plan as it is now, never a cached one.
+        await invalidateSubscriptionCache(req.user.id);
         const state = await getSubscriptionState(req.user.id);
         if (state.missing) return res.json({ success: true, enabled: false });
 

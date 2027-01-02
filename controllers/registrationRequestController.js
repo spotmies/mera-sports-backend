@@ -84,7 +84,7 @@ export const createRequest = async ({ req, reg, event, team, kind, approver, lab
         category_label: label,
         requested_by: req.user.id,
         requested_by_name: myName,
-        old_player_id: oldUser?.id || null,
+        old_player_id: oldUser && !oldUser.guest ? oldUser.id : null,
         old_player_name: oldUser ? nameOf(oldUser) : null,
         old_player_code: oldUser?.player_id || null,
         new_player_id: newUser?.id || null,
@@ -199,7 +199,8 @@ const perform = async (request, actorReq) => {
     };
     const req = {
         user: actorReq.user,
-        body: { oldPlayerId: request.old_player_id },
+        // Without an id the player being replaced has no account: found by name.
+        body: { oldPlayerId: request.old_player_id, oldGuestName: request.old_player_name },
     };
     const args = { req, res, reg, event, newUser, reason: request.reason || "Requested by the player", dryRun: false };
     if (reg.team_id) await replaceInTeam({ ...args, byPlayer: true });

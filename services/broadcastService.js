@@ -224,6 +224,8 @@ export const resolveAudience = async ({ type, eventId, categoryId, includeTeamMe
         if (includeTeamMembers && reg.player_teams?.members) {
             for (const member of asArray(reg.player_teams.members)) {
                 if (!member || typeof member !== "object") continue;
+                // Added by a captain without an account: never messaged.
+                if (member.guest === true) continue;
                 addRecipient({
                     userId: member.id || null,
                     name: member.name || "Team member",

@@ -19,6 +19,7 @@ import { ADDRESS_DETAILS } from "../utils/eventPlayerDetails.js";
 import { logProfileChanges } from "../utils/profileChangeLog.js";
 import { alreadyRegisteredMessage, findSamePlayer } from "../utils/samePlayer.js";
 import { withMobileLock } from "../utils/mobileLock.js";
+import { teamForMember } from "../utils/guestMembers.js";
 
 /* ================= FAMILY VIEW HELPERS ================= */
 
@@ -193,7 +194,7 @@ export const getPlayerDashboard = async (req, res) => {
             let isCaptain = false;
             if (reg.team_id) {
                 const team = teamsById[reg.team_id] || null;
-                teamDetails = team;
+                teamDetails = team && team.captain_id !== userId ? teamForMember(team) : team;
                 if (team) {
                     isCaptain = team.captain_id === userId;
                     isTeamMember = !isCaptain && Array.isArray(team.members) && team.members.some(m =>

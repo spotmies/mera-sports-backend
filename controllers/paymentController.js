@@ -412,7 +412,8 @@ export const validateRegistration = async (req, res) => {
 
         const { fee, groups } = await validateRequestForUser(event, userId, req.body);
         // Continue and the cart's QR / free checkout come through here, before any money moves.
-        await assertPlayerDetails(event, userId);
+        // The registration page asks the details on its next step and says so.
+        if (req.body.detailsLater !== true) await assertPlayerDetails(event, userId);
         res.json({
             success: true,
             fee,

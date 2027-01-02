@@ -14,6 +14,7 @@ import { loadEnteredBy, withEnteredBy } from "../utils/enteredBy.js";
 import { sendEntrySummary } from "../utils/accountEntrySummary.js";
 import { withPlayerDetails } from "../utils/eventPlayerDetails.js";
 import { withPaymentPendingRequests, withPendingRequests } from "../utils/pendingRequests.js";
+import { isGuestMember } from "../utils/guestMembers.js";
 
 // Fire-and-forget WhatsApp status update to the registration's player
 const notifyRegistrationStatusWhatsApp = (playerId, eventName, registrationNo, status) => {
@@ -577,7 +578,7 @@ const notifyTeamOfStatus = async (teamId, eventName, status, enteredByName = nul
             : `${who}'s registration of "${team.team_name}" for ${eventName} was rejected by the organiser.`;
         await Promise.allSettled(
             team.members
-                .filter((m) => m?.id)
+                .filter((m) => m?.id && !isGuestMember(m))
                 .map((m) => createNotification(
                     m.id,
                     status === "verified" ? "Team Registration Confirmed" : "Team Registration Rejected",

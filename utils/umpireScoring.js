@@ -450,7 +450,7 @@ export const playsIn = async (entrants, umpireMobile) => {
         if (cleanMobileDigits(team.captain_mobile) === mine) return true;
         let members = team.members;
         if (typeof members === "string") { try { members = JSON.parse(members); } catch { members = []; } }
-        if ((Array.isArray(members) ? members : []).some((m) => cleanMobileDigits(m?.mobile) === mine)) return true;
+        if ((Array.isArray(members) ? members : []).some((m) => cleanMobileDigits(m?.mobile || m?.guest_mobile) === mine)) return true;
         const memberIds = [...idsIn({ members, captain_id: team.captain_id })].filter((id) => UUID.test(id));
         if (memberIds.length) {
             const people = await read(supabaseAdmin.from("users").select("mobile").in("id", memberIds));
